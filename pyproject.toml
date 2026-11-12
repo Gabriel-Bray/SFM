@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "SFM"
+version = "1.0.0b1"
+description = "Sparse sensor flow reconstruction models (SHRED, Senseiver, Perceiver IO, transformers, diffusion) behind one Pipeline API."
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Gabriel Bray" }]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "matplotlib>=3.8",
+    "torch>=2.1",
+    "h5py>=3.16",
+    "tqdm>=4.65",
+    "transformers>=4.44",
+    "diffusers>=0.21",
+    "einops>=0.7",
+    "pyshred>=1.1",
+]
+
+[project.urls]
+Repository = "https://github.com/Gabriel-Bray/SFM"
+
+[tool.setuptools.packages.find]
+include = ["SFM*"]
