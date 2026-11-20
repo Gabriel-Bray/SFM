@@ -322,7 +322,7 @@ class PatchConvHead(nn.Module):
         grid = self.proj(latent).transpose(1, 2).reshape(B, self.hidden * self.patch_size**2, *self.latent_size) # [B, h*p*p, Px, Py]
         grid = F.pixel_shuffle(grid, self.patch_size)                                                             # [B, h, Px*p, Py*p]
         grid = grid + F.gelu(self.head_in(grid))
-        out  = self.head_out(grid)[:, :, :self.output_size[0], :self.output_size[1]]    
+        out  = self.head_out(grid)[:, :, :self.output_size[0], :self.output_size[1]].permute(0, 2, 3, 1)    
         
         return out
 
