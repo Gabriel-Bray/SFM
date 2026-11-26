@@ -1,109 +1,229 @@
 
 """
-The defaults behind every .config() call of the high level api (pipeline.py). Every field has a default, .config(name=value) changes one.
+SFMModel: the user facing wrapper that ties a dataset, a model and the training loop together.
+
+Workflow:
+    >>> sfm = SFMModel("SHRED")
+    >>> sfm.dataset("run.h5", input_keys=("u",), output_keys=("u", "v"), sequence_length=50)
+    >>> sfm.config(num_sensors=10, indexing_method="rand")      # output_size / seq_len / channels / device come from the dataset
+    >>> sfm.set_losses(use_mse=True)                            # forwarded to the model
+    >>> sfm.fit("runs/shred_01", epochs=500)
+    >>> prediction, truth = sfm.generate()
 
 Globals:
-    - LOSS_TERMS: the use_* loss term names
-    - COMPILE_MODES: the torch.compile modes
+    - MODELS: {name: model class} of every model SFMModel can build
+    - COMPILE_MODES: the torch.compile modes fit accepts
+    - debug: when True, prints the dataset split and the filled in model arguments
 """
 
-from dataclasses import dataclass, field
+import inspect
+import torch
+from torch.utils.data import DataLoader, BatchSampler, SubsetRandomSampler
 
-LOSS_TERMS:     tuple = ("use_mse", "use_l1", "use_huber", "use_var", "use_fluc", "use_smooth", "use_spectral")
-COMPILE_MODES:  tuple = ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs")
+from SFM.models.regressive.SHRED import SHRED
+from SFM.models.regressive.KutzSHRED import KutzSHRED
+from SFM.models.regressive.VoronoiCNN import VoronoiCNN
+from SFM.models.regressive.PerceiverIO import PerceiverIO
+from SFM.models.regressive.Senseiver import Senseiver
+from SFM.models.regressive.Transformer import EncoderDecoderTransformer, EncoderTransformer
+from SFM.models.diffusion.DiffusionUNET import DiffusionUNET
+from SFM.models.diffusion.DiffusionTransformer import DiffusionTransformer
+from SFM.internal import train
+from SFM.utils.utils import get_device, generate_test_dataset
+from SFM.utils.Dataset import DataloaderDataset
 
-@dataclass
-class DataConfig:
+# --- Developer Debug Flags ---
+debug: bool = False
+
+MODELS: dict = {
+    "SHRED":                        SHRED,
+    "KutzSHRED":                    KutzSHRED,
+    "VoronoiCNN":                   VoronoiCNN,
+    "PerceiverIO":                  PerceiverIO,
+    "Senseiver":                    Senseiver,
+    "EncoderDecoderTransformer":    EncoderDecoderTransformer,
+    "EncoderTransformer":           EncoderTransformer,
+    "DiffusionUNET":                DiffusionUNET,
+    "DiffusionTransformer":         DiffusionTransformer,
+}
+
+COMPILE_MODES: tuple = ("default", "reduce-overhead", "max-autotune", "max-autotune-no-cudagraphs")
+
+
+class SFMModel:
     """
-    Options of Dataset2D.config: which h5 file, which variables and how the file is cut down. The file is stored time first, (t, a, b) per variable.
-    crop / downsample / transpose describe the final [time, x, y] field, x = a and y = b unless transpose.
-
-    Fields:
-        path: the h5 file
-        variables: the datasets to read, one channel each
-        crop: ((x0, x1), (y0, y1)) keeps a window, either side can be None
-        downsample: keeps every n-th point, an int or (nx, ny)
-        cut: (t0, t1) or (t0, t1, step) keeps a range of timesteps
-        plane: {dim: index} picks one plane of a file with more dims, e.g. {1: 43} for (t, z, y, x)
-        transpose: swaps the two spatial dims, x = b and y = a
+    One model, one dataset, one training run. Call dataset -> config -> (set_losses) -> fit -> generate.
+    Any attribute not defined here (set_losses, save, manual_sensor_pick, ...) is forwarded to the built model.
     """
-    path:               str             | None = None
-    variables:          tuple[str, ...] | None = None
-    crop:               tuple           | None = None               #? ((x0, x1), (y0, y1))
-    downsample:         int             | tuple = 1
-    cut:                tuple           | None = None               #? (t0, t1) or (t0, t1, step)
-    plane:              dict            | None = None               #? {dim as stored: index}
-    transpose:          bool                   = False
 
-@dataclass
-class PipeConfig:
-    """
-    Options of Pipe.config: dataloaders, optimiser, schedule, stopping and outputs.
+    def __init__(self, model_name: str):
+        """
+        Input:
+            model_name: a key of MODELS
+        """
+        assert(model_name in MODELS), f"[SFMModel]: unknown model {model_name}, pick one of {list(MODELS)}"
 
-    Fields:
-        split: (train, val, test) fractions of the timesteps, in time order
-        batch_size: windows per batch
-        epochs: maximum number of epochs, also the length of the cosine schedule
-        lr / weight_decay: AdamW learning rate and weight decay
-        patience: epochs without improvement before the early stop
-        grad_tracking_frequency: batches between per-loss gradient snapshots
-        use_auto_weighting: weights the loss terms from their gradients, updated every grad_tracking_frequency batches
-        use_lr_warmup / num_warmup_steps: cosine schedule with warm-up and the epochs it warms up for
-        speedy: reduced tracking of metrics
-        device: None picks cuda > mps > cpu
-        output_root: folder the run folder {model}_{time} is written into
-    """
-    split:                      tuple           = (0.7, 0.2, 0.1)   #? train, val, test in time order
-    batch_size:                 int             = 256
-    epochs:                     int             = 1000
-    lr:                         float           = 1e-3
-    weight_decay:               float           = 1e-4
-    patience:                   int             = 150
-    grad_tracking_frequency:    int             = 50                #? batches between per-loss gradient snapshots
-    use_auto_weighting:         bool            = False
-    use_lr_warmup:              bool            = False
-    num_warmup_steps:           int             = 20
-    speedy:                     bool            = True
-    device:                     str | None      = None              #? None picks cuda > mps > cpu
-    output_root:                str             = "outputs"
+        self.model_name:  str  = model_name
+        self.model_class: type = MODELS[model_name]
+        self.device:      torch.device = get_device()
 
-@dataclass
-class ModelSetup:
-    """
-    Options of Model.config that every model shares. The model's own hyperparameters are not here, they are the defaults of its __init__
-    and Model.config takes them by name.
+        self.model:          torch.nn.Module | None = None
+        self.compiled_model: torch.nn.Module | None = None
+        self.data_info:      dict = {}   # output_size / seq_len / in_channels / out_channels, filled by dataset
 
-    Fields:
-        model: a MODELS name (pipeline.py), Model.custom swaps in your own
-        sequence: timesteps in the sensor window
-        sensors: how many, or [[x, y], ...] custom sensor points
-        indexing: sensor layout, one of "midline", "top", "bot", "rand", "rand_const"
-        in_channels: the variables the sensors read (default: every Dataset2D variable)
-        out_channels: what the model outputs (default: in_channels). An out channel that is not a Dataset2D variable is an empty channel
-        compile: False, True (max-autotune-no-cudagraphs) or a torch.compile mode from COMPILE_MODES
-        use_*: the loss terms, bool or weight (True = 1.0), same meaning as loss_flags in losses/losses.py
-        extra_losses: {name: fn} or {name: (fn, weight)} with fn(output, target) -> scalar tensor, both [batch, x, y, channels] in out_channels order
-        extra_space: "physical" hands extra losses denormalised fields, "normalised" hands them what the model returns
-    """
-    model:              str                     = "SHRED"           #? a MODELS name, Model.custom swaps in your own
-    sequence:           int                     = 50
-    sensors:            int | list              = 3                 #? how many, or [[x, y], ...] custom sensor points
-    indexing:           str                     = "rand_const"      #? ["midline", "top", "bot", "rand", "rand_const"]
-    in_channels:        tuple[str, ...] | None  = None
-    out_channels:       tuple[str, ...] | None  = None
-    compile:            bool | str              = True              #? False, True (max-autotune-no-cudagraphs) or one of COMPILE_MODES
+        self.train_dataloader:      DataLoader | None = None
+        self.validation_dataloader: DataLoader | None = None
+        self.test_dataloader:       DataLoader | None = None
 
-    # --- losses ---
-    use_mse:            bool | float            = True
-    use_l1:             bool | float            = False
-    use_huber:          bool | float            = False
-    use_var:            bool | float            = False
-    use_fluc:           bool | float            = False
-    use_smooth:         bool | float            = False
-    use_spectral:       bool | float            = False
-    extra_losses:       dict                    = field(default_factory=dict)   #? {name: fn(output, target)} or {name: (fn, weight)}
-    extra_space:        str                     = "physical"        #? ["physical", "normalised"]
+        print(f"[SFMModel]: {model_name} selected, next call SFMModel.dataset(...) then SFMModel.config(...)")
+        print(f"[SFMModel]: {model_name} arguments = {self.model_signature}")
 
-    def flags(self) -> dict:
-        """Output: {name: value} of every use_* loss term in LOSS_TERMS."""
-        return {name: getattr(self, name) for name in LOSS_TERMS}
+    @property
+    def model_signature(self) -> inspect.Signature:
+        """Output: the signature of the selected model class, i.e. what config accepts."""
+        return inspect.signature(self.model_class)
+
+    def dataset(self,
+                data_file:       str,
+                input_keys:      tuple,
+                output_keys:     tuple,
+                sequence_length: int   = 50,
+                batch_size:      int   = 64,
+                split_ratio:     tuple = (0.7, 0.15, 0.15),
+                stream:          bool  = False) -> "SFMModel":
+        """
+        Builds the train / validation / test dataloaders as three contiguous blocks of time (no window crosses a split).
+        The channels are ordered input_keys first, so the sensors are channels [0, in_channels) of the target.
+
+        Input:
+            data_file: path to the .h5 file, every key shaped [time, x, y]
+            input_keys: keys the sensors read, must be a subset of output_keys
+            output_keys: keys the model reconstructs
+            sequence_length: timesteps per window (the models' seq_len)
+            batch_size: windows per batch
+            split_ratio: (train, validation, test) fractions of the windows, must sum to 1
+            stream: read every batch from disk instead of caching the whole file on the device
+        Output:
+            self, so calls can be chained
+        """
+        input_keys, output_keys = tuple(input_keys), tuple(output_keys)
+        assert(set(input_keys) <= set(output_keys)), f"[SFMModel]: input_keys {input_keys} must be a subset of output_keys {output_keys}"
+        assert(len(split_ratio) == 3 and abs(sum(split_ratio) - 1.0) < 1e-6), f"[SFMModel]: split_ratio must be 3 fractions summing to 1, got {split_ratio}"
+
+        keys = input_keys + tuple(k for k in output_keys if k not in input_keys) # sensors are the leading channels
+        data = DataloaderDataset(data_file, keys, sequence_length, stream=stream, device="cpu" if stream else self.device)
+
+        shape = data.stack.shape # [time, x, y, channels]
+        assert(len(shape) == 4), f"[SFMModel]: expected every key shaped [time, x, y], got stacked shape {shape}"
+
+        # --- contiguous split of the window starts ---
+        n_windows = len(data)
+        n_train   = int(split_ratio[0] * n_windows)
+        n_val     = int(split_ratio[1] * n_windows)
+        starts    = list(range(n_windows))
+        train_idx = starts[:n_train]
+        val_idx   = starts[n_train + sequence_length : n_train + n_val]          # gap of one window so no frame is in two splits
+        test_idx  = starts[n_train + n_val + sequence_length :]
+        assert(train_idx and val_idx and test_idx), f"[SFMModel]: {n_windows} windows is too few for split {split_ratio} with sequence_length {sequence_length}"
+
+        def _loader(idx: list, shuffle: bool) -> DataLoader:
+            sampler = BatchSampler(SubsetRandomSampler(idx) if shuffle else idx, batch_size=batch_size, drop_last=False)
+            return DataLoader(data, sampler=sampler, batch_size=None) # DataloaderDataset builds a whole batch per call
+
+        self.train_dataloader      = _loader(train_idx, shuffle=True)
+        self.validation_dataloader = _loader(val_idx,   shuffle=False)
+        self.test_dataloader       = _loader(test_idx,  shuffle=False)
+
+        self.data_info = dict(output_size  = (shape[1], shape[2]),
+                              seq_len      = sequence_length,
+                              in_channels  = len(input_keys),
+                              out_channels = len(keys))
+
+        print(f"[SFMModel]: data {data_file} | channels {keys} | windows train {len(train_idx)} / val {len(val_idx)} / test {len(test_idx)}")
+        if debug: print(f"[SFMModel]: data_info = {self.data_info}")
+        return self
+
+    def config(self, **model_kwargs) -> "SFMModel":
+        """
+        Builds the model. output_size, seq_len, in_channels, out_channels and device are filled in from dataset
+        when the model takes them and they are not given, anything given here wins.
+
+        Input:
+            model_kwargs: arguments of the model class, see SFMModel.model_signature
+        Output:
+            self, so calls can be chained
+        """
+        accepted = self.model_signature.parameters
+        unknown  = set(model_kwargs) - set(accepted)
+        assert(not unknown), f"[SFMModel]: {self.model_name} does not take {sorted(unknown)}, its arguments are {self.model_signature}"
+
+        defaults = {**self.data_info, "device": self.device}
+        kwargs   = {k: v for k, v in defaults.items() if k in accepted and k not in model_kwargs} | model_kwargs
+
+        missing = [n for n, p in accepted.items() if p.default is inspect.Parameter.empty and n not in kwargs]
+        assert(not missing), f"[SFMModel]: {self.model_name} still needs {missing} (call dataset(...) first to fill the data shaped ones)"
+
+        if debug: print(f"[SFMModel]: building {self.model_name} with {kwargs}")
+        self.model          = self.model_class(**kwargs).to(self.device)
+        self.compiled_model = None
+        return self
+
+    def fit(self,
+            run_folder:   str,
+            epochs:       int  = 1000,
+            patience:     int  = 50,
+            compile:      bool = True,
+            compile_mode: str  = "max-autotune",
+            **train_kwargs) -> "SFMModel":
+        """
+        Trains the model with internal.train, the best weights (by validation loss) are loaded when it returns.
+
+        Input:
+            run_folder: folder for the checkpoint, the STOP file and the tensorboard logs
+            epochs: maximum number of epochs
+            patience: epochs without validation improvement before the early stop
+            compile: run torch.compile on the model first
+            compile_mode: one of COMPILE_MODES
+            train_kwargs: forwarded to internal.train (optimizer, learning_rate, weight_decay, scheduler, use_awd, ...)
+        Output:
+            self, so calls can be chained
+        """
+        assert(self.model is not None), "[SFMModel]: call config(...) before fit"
+        assert(self.train_dataloader is not None), "[SFMModel]: call dataset(...) before fit"
+        assert(compile_mode in COMPILE_MODES), f"[SFMModel]: compile_mode must be one of {COMPILE_MODES}, got {compile_mode}"
+
+        self.compiled_model = torch.compile(self.model, mode=compile_mode) if compile else self.model
+
+        train(model             = self.compiled_model,
+              uncompiled_model  = self.model,
+              train_loader      = self.train_dataloader,
+              validation_loader = self.validation_dataloader,
+              run_folder_root   = run_folder,
+              epochs            = epochs,
+              patience          = patience,
+              device            = self.device,
+              **train_kwargs)
+        return self
+
+    def generate(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Runs the model over the test split (inference for diffusion models, forward otherwise).
+
+        Output:
+            (prediction, truth): both [timesteps, x, y, out_channels] on the cpu, in time order
+        """
+        assert(self.model is not None), "[SFMModel]: call config(...) (and fit) before generate"
+        assert(self.test_dataloader is not None), "[SFMModel]: call dataset(...) before generate"
+
+        model = self.compiled_model if self.compiled_model is not None else self.model
+        return generate_test_dataset(model, self.test_dataloader, self.device)
+
+    def __getattr__(self, name: str):
+        """Forwards unknown attributes (set_losses, save, manual_sensor_pick, ...) to the built model."""
+        model = self.__dict__.get("model") # __dict__ lookup, so a missing model can not recurse back into __getattr__
+        if model is None:
+            raise AttributeError(f"[SFMModel]: no attribute {name}, and no model built yet to forward it to (call config(...) first)")
+        return getattr(model, name)
+
+    def __repr__(self) -> str:
+        return f"SFMModel({self.model_name}, device={self.device}, data={self.data_info or 'not set'})\n{self.model if self.model is not None else 'model not configured'}"

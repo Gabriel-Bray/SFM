@@ -63,24 +63,6 @@ def get_time() -> str:
     if debug: print(f"[time]: {time}")
     return time
 
-def time_function(fn):
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        time_start = time.perf_counter()
-
-        out = fn(*args, **kwargs)
-
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
-        time_end = time.perf_counter()
-
-        print(f"[time_function]: runtime ({fn.__name__}) = {1000 * (time_end - time_start):.4f} ms")
-        return out
-
-    return wrapper
-
 def move_to_device(device: str, *args:  torch.Tensor | list | tuple) -> tuple:
 
     """Takes in any tensors, or (nested) lists / tuples of tensors -> returns a tuple of the args with every tensor on device, containers keep their type"""
@@ -131,39 +113,6 @@ def generate_test_dataset(model: torch.nn.Module, test_dataloader, device, autoc
             return tuple(torch.cat(col, dim=0) for col in zip(*tups))
     else:
         return tuple(map(list, zip(*tups)))
-
-def get_optimizer(params, optimizer: str, lr: float, weight_decay: float):
-    if optimizer == "AdamW":
-        return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
-    elif optimizer == "Adam":
-        return torch.optim.Adam(params, lr=lr, weight_decay=weight_decay)
-    elif optimizer == "SGD":
-        return torch.optim.SGD(params, lr=lr, weight_decay=weight_decay, momentum=0.9)
-    elif optimizer == "RMSprop":
-        return torch.optim.RMSprop(params, lr=lr, weight_decay=weight_decay)
-    elif optimizer == "Adagrad":
-        return torch.optim.Adagrad(params, lr=lr, weight_decay=weight_decay)
-    else:
-        raise ValueError(
-            f"Unsupported optimizer {optimizer!r}. Choose from: "
-            "'Adam', 'AdamW', 'SGD', 'RMSprop', or 'Adagrad'."
-        )
-
-def auto_self_assign(cls):
-    init = cls.__init__
-    signature = inspect.signature(init)
-        
-    @functools.wraps(init)
-    def new_init(self, *args, **kwargs):
-        bound = signature.bind(self, *args, **kwargs)
-        bound.apply_defaults()
-        for k, v in bound.arguments.items():
-            if k != 'self':
-                setattr(self, k, v)
-        init(self, *args, **kwargs)
-            
-    cls.__init__ = new_init
-    return cls
 
 def to_numpy(x: torch.Tensor | np.ndarray) -> np.ndarray:
     if isinstance(x, torch.Tensor):

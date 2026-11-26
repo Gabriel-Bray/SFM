@@ -1,116 +1,187 @@
 
 """
-This file defines Dataset, a torch Dataset wrapped around any .h5 file. It has two modes.
+Dataset.py
+==========
 
-Mode 1 is a plain load and inspect of the file, every other attribute is forwarded to the open h5py.File.
-Mode 2 is entered by calling __advanced_init__ which slices a chosen set of subdatasets, stacks them along a channel dim
-and defines the time axis, after which the object indexes / builds loaders over a chunk of data:
-    "chunk of data" : [batch, sequence, x, y, channels]
+Lazy, torch-friendly wrappers around .h5 (HDF5) files.
 
-Function of Functions:
+Nothing is read from disk until it is indexed: each wrapper holds h5py pointers and
+only pulls the requested slice, converting it to a float32 torch.Tensor on the way out.
 
-Mode 1:
+Classes:
+    - Field: lazy view of a single h5 key; indexing returns a float32 tensor of that slice
+    - Stack: lazy view of several same-shaped h5 keys stacked on a new last (channel) axis
+    - Dataset: torch Dataset wrapped around any .h5 file (inspect keys, fetch fields, save dicts)
+    - DataloaderDataset: sliding-window dataset over a Stack, built for batched DataLoader use
+
+Functions of Dataset:
     - keys: property, returns the keys of the .h5 file which are the "subdatasets" inside the file
-    - info: prints each key, shape and dtype
-    - getvar(key): returns a h5 pointer to the specific subdataset
+    - stack: property, Stack over requested_keys
+    - info(): prints each key, shape and dtype
+    - getvar(key): returns a Field (lazy h5 pointer) to the specific subdataset
     - save(file, data_dict): staticmethod, writes every tensor / np.ndarray in data_dict to a new .h5 file, skips anything else
 
-Mode 2:
-    - __advanced_init__(vars_of_interest, collapse_dims, collapse_idxs, timestep_dim): reads and slices each var (collapse_idxs are applied
-        along collapse_dims), stacks them into self.data shaped [time, ..., channels] as float32, where time is moved from timestep_dim to dim 0
-    - __len__ / __getitem__: number of timesteps / indexes self.data along time
-    - build_dataloaders(data_split_ratios, batch_size, sequence_length): splits time into [train][val][test] in order, unfolds each split into
-        overlapping windows and returns one DataLoader per ratio. each batch is one contiguous chunk, only the train loader shuffles
-        (batch-to-batch, never inside a batch). only the sequential split is implemented
-
 Globals:
-    - debug: when True, prints the file, slicing and loader traffic
+    - debug: when True, prints the file and loader traffic
 
+Example:
+    >>> ds = Dataset("run.h5", requested_keys=("u", "v"))
+    >>> ds.info()
+    >>> u = ds.getvar("u")[0:10]                       # float32 tensor, reads only rows 0..9
+    >>> Dataset.save("out.h5", {"u": u})
 """
 
 import torch
 import h5py
-import traceback
 import numpy as np
 from torch.utils.data import DataLoader, Dataset as TorchDataset
 
 # --- Developer Debug Flags ---
 debug: bool = False
 
+
+class Field:
+    """
+    Lazy view of one h5 key: indexing reads only that slice and returns a float32 tensor.
+
+    Args:
+        h5_dataset (h5py.Dataset): open h5 dataset to wrap.
+
+    Attributes:
+        h5 (h5py.Dataset): the wrapped dataset. Any attribute not defined on Field
+            (shape, dtype, chunks, attrs, ...) is forwarded to it.
+    """
+
+    def __init__(self, h5_dataset: h5py.Dataset):
+        self.h5 = h5_dataset
+
+    def __getitem__(self, idx):
+        """
+        Read a slice from disk.
+
+        Args:
+            idx: any index h5py accepts (int, slice, tuple of slices, sorted index list).
+
+        Returns:
+            torch.Tensor: float32 tensor holding just the requested slice.
+        """
+        return torch.as_tensor(self.h5[idx], dtype=torch.float32) # h5py reads just idx -> numpy -> tensor
+
+    def __getattr__(self, name): # shape, dtype, chunks, attrs... fall through to h5py
+        """Forward unknown attributes to the underlying h5py.Dataset."""
+        return getattr(self.h5, name)
+
+    def __len__(self):
+        """Length of the first axis of the underlying dataset."""
+        return len(self.h5)
+
+
+class Stack:
+    """
+    Lazy view of several h5 keys stacked along a new last (channel) axis.
+    Indexing reads only that slice from each key and returns one float32 tensor.
+
+    Args:
+        loaded_file (h5py.File): open h5 file holding the keys.
+        keys (tuple): names of the keys to stack. Order sets the channel order.
+
+    Attributes:
+        keys (tuple): the stacked key names, in channel order.
+        h5s (list[h5py.Dataset]): one h5 pointer per key.
+        shapes (set[tuple]): set of the keys' shapes; must have exactly one entry.
+
+    Raises:
+        AssertionError: if the keys do not all share the same shape.
+    """
+
+    def __init__(self, loaded_file: h5py.File, keys: tuple):
+        self.keys = tuple(keys)
+        self.h5s  = [loaded_file[k] for k in self.keys]
+        self.shapes = {d.shape for d in self.h5s}
+        assert(len(self.shapes) == 1), f"[Stack]: every key must share a shape to stack, got {dict(zip(self.keys, (d.shape for d in self.h5s)))}"
+
+    def __getitem__(self, idx):
+        """
+        Read the same slice from every key and stack them.
+
+        Args:
+            idx: any index h5py accepts (int, slice, tuple of slices, sorted index list).
+
+        Returns:
+            torch.Tensor: float32 tensor of shape [*slice_shape, len(keys)].
+        """
+        return torch.stack([torch.as_tensor(d[idx], dtype=torch.float32) for d in self.h5s], dim=-1) # h5py reads just idx -> numpy -> tensor
+
+    def __len__(self):
+        """Length of the first axis (shared by every key)."""
+        return len(self.h5s[0])
+
+    @property
+    def shape(self) -> tuple:
+        """tuple: full stacked shape, (*key_shape, len(keys))."""
+        return (*self.h5s[0].shape, len(self.h5s))
+
+
 class Dataset(TorchDataset):
-    def __init__(self, 
-                 path : str, 
+    """
+    torch Dataset wrapped around any .h5 file.
+
+    Opens the file read-only on construction and keeps it open for the lifetime of the object.
+
+    Args:
+        path (str): path to the .h5 file.
+        requested_keys (tuple): keys that must exist in the file; also the keys used by `stack`.
+
+    Attributes:
+        path (str): path to the .h5 file.
+        requested_keys (tuple): keys checked on open and used by `stack`.
+        file (h5py.File): the open, read-only h5 file.
+
+    Raises:
+        AssertionError: if the path is not an HDF5 file or a requested key is missing.
+        AttributeError: if the file handle could not be created.
+    """
+
+    def __init__(self,
+                 path : str,
+                 requested_keys : tuple,
                 ):
 
         self.path = path
+        self.requested_keys = requested_keys
 
+        # --- Check requested keys exist ---
+        for key in requested_keys:
+            assert(key in self.file.keys()), f"[Dataset]: key {key} not found in dataset!"
+
+        # --- Open the file ---
         assert(h5py.is_hdf5(self.path)), f"[Dataset]: only h5 files are supported, could not open {self.path}"
         self.file = h5py.File(self.path, 'r')
 
-        self.data = None
-        self.advanced_available = False
-        
         if self.file is None:
             raise AttributeError("[Dataset]: __init__ was unable to build self.file and returned None")
 
         if debug: print(f"[Dataset]: opened {self.path} | {len(self.file.keys())} keys")
 
-    def __advanced_init__(self,
-                          vars_of_interest  : tuple[str],
-                          collapse_dims     : tuple[int] = (), 
-                          collapse_idxs     : tuple[int | slice] = (),
-                          timestep_dim      : int = 0,
-                          ):
-
-        if debug: print(f"[Dataset]: collapse_dims = {collapse_dims} | collapse_idxs = {collapse_idxs} | timestep_dim = {timestep_dim}")
-        if debug: print(f"[Dataset]: vars_of_interest = {vars_of_interest}")
-        if debug: print(f"[Dataset]: keys in file = {list(self.file.keys())}")
-
-        idx = Dataset._convert_collapse(collapse_dims, collapse_idxs)
-        tentative_shape  = None
-        subdatasets     = []
-
-        if debug: print(f"[Dataset]: slice index = {idx}")
-
-        for var in vars_of_interest:
-            try:
-                subdataset = self.file[var][idx]
-                shape = subdataset.shape
-                subdatasets.append(torch.as_tensor(subdataset, dtype=torch.float32))
-
-                if debug: print(f"[Dataset]: read var = {var} | sliced shape = {shape} | tentative_shape = {tentative_shape}")
-
-                if tentative_shape is None:
-                    tentative_shape = shape
-                else:
-                    assert(tentative_shape == shape), f"[Dataset]: Error, shape does not match tentative shape: var = {var} | tentative_shape = {tentative_shape} | shape = {shape}"
-
-            except Exception as e:
-                print(f"[Dataset]: Error, in getting var: {var} | {type(e).__name__}: {e}")
-                if debug: traceback.print_exc()
-                raise
-
-        assert(timestep_dim not in collapse_dims), f"[Dataset]: timestep_dim = {timestep_dim} cannot be collapsed | collapse_dims = {collapse_dims}"
-
-        self.advanced_available = True
-        self.timesteps = tentative_shape[timestep_dim]
-        self.data = torch.stack(subdatasets, dim=-1).movedim(timestep_dim, 0) # [time, ..., channels]
-
-        if debug: print(f"[Dataset]: done | timesteps = {self.timesteps} | data shape = {tuple(self.data.shape)} | dtype = {self.data.dtype}")
-        
-    def __getattr__(self, name):
-        if name in self.file.keys():
-            return self.file[name]
-        
-        # only reached when normal lookup fails, forwards to the h5 file    
-        return getattr(self.file, name)
-
     @property
     def keys(self):
+        """h5py KeysViewHDF5: names of every top-level subdataset / group in the file."""
         if debug: print(f"[Dataset]: returning keys of {self.path}")
         return self.file.keys()
 
+    @property
+    def stack(self):
+        """Stack: lazy stacked view of `requested_keys`, channel order matches the tuple."""
+        Stack(self.file, self.requested_keys)
+
     def info(self):
+        """
+        Print the name, shape and dtype of every top-level key.
+        Groups (and other non-dataset nodes) print their type instead of a shape.
+
+        Returns:
+            None
+        """
         if debug: print(f"[Dataset]: printing info for {len(self.file.keys())} keys")
         for key in self.file.keys():
             node = self.file[key]
@@ -120,26 +191,36 @@ class Dataset(TorchDataset):
                 print(f"[Dataset]: key = {key} | Type = {type(node)} (Not a shape-bearing dataset)")
 
     def getvar(self, key: str):
+        """
+        Get a lazy view of one key.
+
+        Args:
+            key (str): name of the subdataset in the file.
+
+        Returns:
+            Field: lazy view; index it to read a float32 tensor.
+
+        Raises:
+            KeyError: if the key is not in the file.
+        """
         if debug: print(f"[Dataset]: returning h5 pointer to {key}")
-        return self.file[key]
-
-    @staticmethod
-    def _convert_collapse(collapse_dims: tuple[int], collapse_idxs: tuple[int | slice]) -> tuple:
-        assert(len(collapse_dims) == len(collapse_idxs)), f"[Dataset]: collapse_dims = {collapse_dims} and collapse_idxs = {collapse_idxs} must pair up"
-        if len(collapse_dims) == 0:
-            if debug: print("[Dataset]: no collapse requested, using full slice")
-            return (slice(None),)
-
-        dims = [slice(None)] * (max(collapse_dims) + 1)
-
-        for d, idx in zip(collapse_dims, collapse_idxs):
-            dims[d] = idx
-            if debug: print(f"[Dataset]: collapsing dim {d} with {idx}")
-
-        return tuple(dims)
+        return Field(self.file[key])
 
     @staticmethod
     def save(file: str, data_dict: dict):
+        """
+        Write arrays to a new .h5 file, one key per entry. Overwrites `file` if it exists.
+
+        Tensors are detached and moved to CPU before writing. Entries that are not a
+        torch.Tensor or np.ndarray are skipped (logged when `debug` is True).
+
+        Args:
+            file (str): output .h5 path.
+            data_dict (dict[str, torch.Tensor | np.ndarray]): key -> array to write.
+
+        Returns:
+            None
+        """
         with h5py.File(file, mode = "w") as f:
             for key in data_dict.keys():
                 if isinstance(data_dict[key], (np.ndarray, torch.Tensor)):
@@ -148,51 +229,63 @@ class Dataset(TorchDataset):
                     if debug: print(f"[Dataset]: saving {key} to file {file} | shape = {data.shape} | dtype = {data.dtype}")
                 else:
                     if debug: print(f"[Dataset]: failed to save {key} to file {file}, key was not tensor or np.array: {type(data_dict[key])}")
-                    
+
+
+class DataloaderDataset(TorchDataset):
+    """
+    Sliding windows of length `sequence_length` over a Stack, along the first (time) axis.
+
+    __getitem__ takes a *list* of window starts and returns the whole batch at once, so use it
+    with a BatchSampler and `batch_size=None` on the DataLoader:
+
+        >>> ds = DataloaderDataset("run.h5", ("u", "v"), sequence_length=16)
+        >>> sampler = BatchSampler(RandomSampler(ds), batch_size=32, drop_last=False)
+        >>> loader = DataLoader(ds, sampler=sampler, batch_size=None)
+
+    Args:
+        path (str): path to the .h5 file.
+        keys (tuple): keys to stack as channels; all must share a shape.
+        sequence_length (int): number of time steps per window.
+        stream (bool): if False (default), read the whole Stack into memory once on init.
+            If True, read each batch from disk on demand (for files too large for memory).
+        device (str): device for the in-memory cache. Ignored when `stream` is True.
+
+    Attributes:
+        path (str): path to the .h5 file.
+        keys (tuple): stacked keys, in channel order.
+        sl (int): sequence (window) length.
+        stream (bool): whether batches are read from disk.
+        cache (torch.Tensor | None): full [T, ..., C] data when not streaming, else None.
+    """
+
+    def __init__(self, path: str, keys: tuple, sequence_length: int, stream: bool = False, device: str = "cpu"):
+        self.path, self.keys, self.sl, self.stream = path, tuple(keys), sequence_length, stream
+        self._stack = None                                            # opened lazily, once per worker
+        self.cache  = None if stream else self.stack[:].to(device)    # [T, ..., C], one read, stays put
+
+    @property
+    def stack(self) -> Stack:
+        """Stack: lazily opened on first access, so each DataLoader worker opens its own file handle."""
+        if self._stack is None:
+            self._stack = Stack(h5py.File(self.path, "r"), self.keys)
+        return self._stack
+
     def __len__(self):
-        assert(self.advanced_available), "[Dataset]: __len__ requires advanced init!"
-        if debug: print(f"[Dataset]: returning length = {self.timesteps}")
-        return self.timesteps
+        """Number of valid window starts: T - sequence_length + 1."""
+        return len(self.stack) - self.sl + 1
 
-    def __getitem__(self, index: tuple):
-        assert(self.advanced_available), "[Dataset]: __getitem__ requires advanced init!"
-        if debug: print(f"[Dataset]: getting index = {index} from data shape = {tuple(self.data.shape)}")
-        return self.data.__getitem__(index)
+    def __getitem__(self, starts: list[int]):
+        """
+        Build a batch of windows from one contiguous read.
 
-    def build_dataloaders(self, data_split_ratios: tuple, batch_size: int, sequence_length: int):
-        assert(self.advanced_available),"[Dataset]: build_dataloaders requires advanced init!"
-        assert(sum(data_split_ratios) == 1.0), f"[Dataset]: sum of data_split_ratios must equal 1.0, equals {sum(data_split_ratios)}!"
+        Args:
+            starts (list[int]): window start indices, each in [0, len(self)).
 
-        if debug: print(f"[Dataset]: building dataloaders | ratios = {data_split_ratios} | batch_size = {batch_size} | sequence_length = {sequence_length} | sequential_split = {sequential_split}")
-
-        if True: # Placeholder for other split regiemes if needed.
-            dataloaders = []
-            curr_idx = 0
-
-            for i, ratio in enumerate(data_split_ratios):
-                training_idx = 0 # this suffles batch-to-batch so that batches are not sequential. intra-batch is always sequential
-
-                if i == len(data_split_ratios) - 1:
-                    length = (self.timesteps - curr_idx) # prevents rounding errors causing the last timesteps to be skipped
-                else: 
-                    length = round(ratio * self.timesteps)
-                
-                assert(length >= sequence_length), f"[Dataset]: split {i} holds {length} timesteps, fewer than sequence_length = {sequence_length}"
-
-                # This builds [time, sequence_length, x, y, channels] by unfolding each section [data] = [train][val][test] for each loader.
-                
-                unfolded_data = self[curr_idx:curr_idx + length].unfold(0, sequence_length, 1).movedim(-1, 1)
-        
-                # Then this splits the time dim into batches [train] -> [batch1][batch2]...[batch-1]. Each batch is now one datapoint to maintain one batch is continuous
-                batches = unfolded_data.split(batch_size, dim=0)
-
-                if debug: print(f"[Dataset]: Dataloader: ratio = {ratio} | length = {length} | range = [{curr_idx}:{curr_idx + length}] | unfolded shape = {tuple(unfolded_data.shape)} | batches = {len(batches)} | shuffle = {i == training_idx}")
-
-                dataloaders.append(DataLoader(
-                    batches, batch_size=1, shuffle=(i == training_idx), collate_fn=lambda b: b[0],
-                ))
-
-                curr_idx += length
-
-            return dataloaders    
-        
+        Returns:
+            torch.Tensor: float32 tensor of shape [B, sequence_length, ..., C], where
+                B = len(starts) and C = len(keys). On `device` if cached, else CPU.
+        """
+        lo, hi = min(starts), max(starts) + self.sl
+        block  = self.cache[lo:hi] if self.cache is not None else self.stack[lo:hi]   # one contiguous read
+        idx    = torch.as_tensor(starts, device=block.device) - lo
+        return block.unfold(0, self.sl, 1)[idx].movedim(-1, 1)                         # [B, seq, ..., C]

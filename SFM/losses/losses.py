@@ -4,7 +4,6 @@ The shared training objective, the default every model's .losses hands off to (M
 
 Globals:
     - debug: when True, prints the loss names / values and turns on autograd anomaly detection
-    - loss_flags: the default on / off switch for each term, set by Pipe.fit from Model.config (pipeline.py) and read at call time
 """
 
 import torch
@@ -14,23 +13,15 @@ import torch.nn.functional as F
 debug = False
 torch.autograd.set_detect_anomaly(debug)
 
-loss_flags = dict(use_mse             = False,
-                  use_l1              = False,
-                  use_huber           = False,
-                  use_var             = False,
-                  use_fluc            = False,
-                  use_smooth          = False,
-                  use_spectral        = False)
-
 def losses(output: torch.Tensor,
            target: torch.Tensor,
-           use_mse:             bool | float | None = None, #? True = 1.0, False / 0.0 skips, a number weights the term
-           use_l1:              bool | float | None = None,
-           use_huber:           bool | float | None = None,
-           use_var:             bool | float | None = None,
-           use_fluc:            bool | float | None = None,
-           use_smooth:          bool | float | None = None,
-           use_spectral:        bool | float | None = None,
+           use_mse:             bool | float = True, #? True = 1.0, False / 0.0 skips, a number weights the term
+           use_l1:              bool | float = False,
+           use_huber:           bool | float = False,
+           use_var:             bool | float = False,
+           use_fluc:            bool | float = False,
+           use_smooth:          bool | float = False,
+           use_spectral:        bool | float = False,
            extra_losses: dict = {}, # {"name" : value}
            ) -> tuple[list[torch.Tensor], list[str]]:
     """
@@ -38,20 +29,11 @@ def losses(output: torch.Tensor,
 
     Input:
         output / target: both [batch, x, y, channels]
-        use_*: per term override, bool or weight (True = 1.0, False / 0.0 skips), None reads loss_flags
+        use_*: per term switch, bool or weight (True = 1.0, False / 0.0 skips)
         extra_losses: {name: scalar tensor}, appended as they are
     Output:
         (list of weighted scalar loss tensors, list of matching names)
     """
-
-    # read loss_flags at call time
-    use_mse             = loss_flags["use_mse"]             if use_mse             is None else use_mse
-    use_l1              = loss_flags["use_l1"]              if use_l1              is None else use_l1
-    use_huber           = loss_flags["use_huber"]           if use_huber           is None else use_huber
-    use_var             = loss_flags["use_var"]             if use_var             is None else use_var
-    use_fluc            = loss_flags["use_fluc"]            if use_fluc            is None else use_fluc
-    use_smooth          = loss_flags["use_smooth"]          if use_smooth          is None else use_smooth
-    use_spectral        = loss_flags["use_spectral"]        if use_spectral        is None else use_spectral
 
     # [batch, x, y, channels]
     assert(output.shape == target.shape), f"[losses]: target and output must have same shape got target.shape = {target.shape} | output.shape = {output.shape}"

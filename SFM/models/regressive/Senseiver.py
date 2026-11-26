@@ -10,7 +10,7 @@ import math
 import torch
 import torch.nn as nn
 from einops import rearrange
-from SFMv2.models.abstract import ModelClass
+from SFM.models.abstract import ModelClass
 from dataclasses import dataclass
 
 # --- Developer Debug Flags ---

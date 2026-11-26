@@ -21,10 +21,11 @@ dependencies = [
     "diffusers>=0.21",
     "einops>=0.7",
     "pyshred>=1.1",
+    "tensorboard>=2.14",
 ]
 
 [project.urls]
 Repository = "https://github.com/Gabriel-Bray/SFM"
 
 [tool.setuptools.packages.find]
-include = ["SFM*"]
+include = ["SFM", "SFM.*"]

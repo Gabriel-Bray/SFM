@@ -1,5 +1,5 @@
 """
-PercieverIO: DeepMind's Perceiver IO (huggingface) for field reconstruction, cross attending sensor tokens into a latent array and decoding with one fourier query per grid point.
+PerceiverIO: DeepMind's Perceiver IO (huggingface) for field reconstruction, cross attending sensor tokens into a latent array and decoding with one fourier query per grid point.
 
 Globals:
     - debug: when True, prints the running stats and turns on autograd anomaly detection
@@ -7,11 +7,10 @@ Globals:
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from transformers import PerceiverConfig, PerceiverModel
 from SFM.models.abstract import ModelClass
 from dataclasses import dataclass
-from SFM.models.fourierEncoder import fourierEncoder
+from SFM.model_helpers.FourierEncoder import FourierEncoder
 from transformers.models.perceiver.modeling_perceiver import PerceiverBasicDecoder
 
 # --- Developer Debug Flags ---
@@ -19,7 +18,7 @@ debug = False
 torch.autograd.set_detect_anomaly(debug)
 
 @dataclass(eq=False, repr=False) #! eq=False keeps nn.Module's hash, repr=False keeps ModelClass's repr
-class PercieverIO(ModelClass):
+class PerceiverIO(ModelClass):
     """
     DeepMind's Perceiver IO (huggingface) for field reconstruction.
     A dataclass whose fields are the arguments stored on self, the shared api is inherited from ModelClass (abstract.py).
@@ -61,6 +60,7 @@ class PercieverIO(ModelClass):
     def __post_init__(self):
         """Builds the sensor tokenizer, the fourier location embedding, the PerceiverModel and the PerceiverBasicDecoder."""
         super().__init__()
+        if self.indexing_method not in ("rand", "manual"): self.static_sensor_pick(self.indexing_method, self.output_size, self.num_sensors) # fixed layouts live in the sensor buffers, "manual" needs model.manual_sensor_pick(pts, output_size) after construction
 
         config = PerceiverConfig(
             d_model=self.d_model,                                        # Latent feature dimension
@@ -73,7 +73,7 @@ class PercieverIO(ModelClass):
         )
 
         self.tokenizer  = nn.Linear(self.in_channels*self.seq_len, self.d_model)
-        self.embed      = fourierEncoder(2, self.d_model, norm_to_max=max(self.output_size))
+        self.embed      = FourierEncoder(2, self.d_model, norm_to_max=max(self.output_size))
         self.model      = PerceiverModel(config)
         self.decoder    = PerceiverBasicDecoder(
             config,
@@ -84,42 +84,6 @@ class PercieverIO(ModelClass):
             use_query_residual=True,
         )
 
-    def forward(self, batch): 
-        """
-        Samples the sensors and, when normalize_outputs, normalises them with the running stats (updated in training only).
-
-        Input:
-            batch: [batch, seq_len, x, y, out_channels]
-        Output:
-            (output, target): both [batch, x, y, out_channels], normalised in training, physical in eval
-        """
-        batch = self.standard_input(batch, self.output_size, self.seq_len, self.out_channels)
-        return_dict  = self.index(batch, self.num_sensors, self.indexing_method, True, channel_slice=slice(0, self.in_channels, None))
-        sensors_vals = return_dict["sensors_vals"]  # [batch, seq, numsens, channels]
-        sensors_locs = return_dict["sensor_locs"]   # [batch, numsens, 2]
-        target       = return_dict["target"]        # [batch, x, y, channels]
-
-        if not self.normalize_outputs:
-            out = self.predict(sensors_vals, sensors_locs)
-            return out, target
-
-        # stats only move in training, but the sensors are normalised in both modes so eval sees the same input scale
-        if self.training:
-            self.update_running_stats(sensors_vals, self.in_channels, self.out_channels, self.momentum)
-
-            if debug:
-                print(f"[{type(self).__name__}]: momentum = {self.momentum}")
-                print(f"[PercieverIO]: input mean = {self.input_mean}, output mean = {self.output_mean}")
-                print(f"[PercieverIO]: input std = {self.input_std}, output std = {self.output_std}")
-
-        sensors = self.normalise(sensors_vals, self.input_mean, self.input_std, dim=-1)
-        out     = self.predict(sensors, sensors_locs)
-
-        if self.training: 
-            return out, self.normalise(target, self.output_mean, self.output_std, dim=-1) # loss in normalised space
-        else:             
-            return self.denormalise(out, self.output_mean, self.output_std, dim=-1), target # physical units
-    
     def predict(self, sensors_vals, sensors_locs):
         """
         tokens = embed(location) + tokenizer(sensor window), encoded to latents and decoded at every grid point query.

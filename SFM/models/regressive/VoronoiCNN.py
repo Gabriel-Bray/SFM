@@ -7,14 +7,9 @@ Globals:
 Authors: text = Claude Opus 5 | code = Gabriel Bray
 """
 
-import os
 import torch
 import torch.nn as nn
-import numpy as np
-import matplotlib.pyplot as plt
 from dataclasses import dataclass
-from SFM.utils.utils import get_time
-from SFM.utils.plots import PLOT_STYLE
 from SFM.models.abstract import ModelClass
 
 # --- Developer Debug Flags ---
@@ -30,7 +25,7 @@ class VoronoiCNN(ModelClass):
     Fields:
         num_sensors: number of sensors
         batch_size: batch size, stored only
-        sequence_length: timesteps in the sensor window
+        seq_len: timesteps in the sensor window
         output_size: (x, y) of one snapshot
         indexing_method: sensor layout handed to index (abstract.py)
         use_sensor_locations: stored only
@@ -45,7 +40,7 @@ class VoronoiCNN(ModelClass):
     """
     num_sensors:          int
     batch_size:           int
-    sequence_length:      int
+    seq_len:              int
     output_size:          tuple[int, int]
     indexing_method:      str
     use_sensor_locations: bool = True
@@ -59,11 +54,12 @@ class VoronoiCNN(ModelClass):
     momentum:             float = 0.05
 
     def __post_init__(self) -> None:
-        """Builds the conv2d / relu (/ dropout) stack taking sequence_length * in_channels tessellated maps plus the sensor mask."""
+        """Builds the conv2d / relu (/ dropout) stack taking seq_len * in_channels tessellated maps plus the sensor mask."""
         super().__init__()
+        if self.indexing_method not in ("rand", "manual"): self.static_sensor_pick(self.indexing_method, self.output_size, self.num_sensors) # fixed layouts live in the sensor buffers, "manual" needs model.manual_sensor_pick(pts, output_size) after construction
 
         # one tessellated map per timestep and channel plus the sensor mask
-        self.cnn_in_channels      = self.sequence_length * self.in_channels + 1 # pointwise mask to show model exact sensor location.
+        self.cnn_in_channels      = self.seq_len * self.in_channels + 1 # pointwise mask to show model exact sensor location.
         self.activation           = nn.ReLU
 
         self.cnn = nn.ModuleList()
@@ -80,41 +76,28 @@ class VoronoiCNN(ModelClass):
 
         self.cache = {"tessellated_grid_idx": None, "indices_grid_idx": None, "locations" : None}
 
-    def forward(self, batch): 
+    def predict(self, sensor_vals, sensor_locs):
         """
-        Samples the sensors and, when normalize_outputs, normalises them with the running stats (updated in training only).
+        Tessellates the sensors onto the grid and runs the conv stack in bf16.
 
         Input:
-            batch: [batch, sequence_length, x, y, out_channels]
+            sensor_vals: [batch, seq, num_sensors, in_channels]
+            sensor_locs: [batch, num_sensors, 2] as (x, y) grid indices
         Output:
-            (output, target): both [batch, x, y, out_channels], normalised in training, physical in eval
+            [batch, x, y, out_channels]
         """
-        batch        = self.standard_input(batch, self.output_size, self.sequence_length, self.out_channels)
-        return_dict  = self.index(batch, self.num_sensors, self.indexing_method, return_locations=True, channel_slice=slice(0, self.in_channels, None))
-        sensors_vals = return_dict["sensors_vals"]   # [batch, seq, numsens, channels]
-        sensor_locs  = return_dict["sensor_locs"]    # [batch, numsens, 2]
-        target       = return_dict["target"]         # [batch, x, y, channels]
+        tessellated_grid_idx, indices_grid_idx = VoronoiCNN._voronoi_tessellate_2d(locations=sensor_locs, output_size=self.output_size)
+        inpt = VoronoiCNN._build_input(sensor_vals, tessellated_grid_idx, indices_grid_idx)
 
-        if not self.normalize_outputs:
-            out = self.predict(sensors_vals, sensor_locs)
-            return out, target
+        with torch.autocast(sensor_vals.device.type, dtype=torch.bfloat16): 
+            out = self.cnn(inpt).permute(0, 2, 3, 1) 
+            # [batch, out_channels, x, y] -> [batch, x, y, out_channels]
+        
+        out = out.float() # back to fp32 so the losses compare against the fp32 target
 
-        # stats only move in training, but the sensors are normalised in both modes so eval sees the same input scale
-        if self.training:
-            self.update_running_stats(sensors_vals, self.in_channels, self.out_channels, self.momentum)
+        out = self.standard_output(out, self.output_size, self.out_channels)
 
-            if debug:
-                print(f"[{type(self).__name__}]: momentum = {self.momentum}")
-                print(f"[VoronoiCNN]: input mean = {self.input_mean}, output mean = {self.output_mean}")
-                print(f"[VoronoiCNN]: input std = {self.input_std}, output std = {self.output_std}")
-
-        sensors_vals = self.normalise(sensors_vals, self.input_mean, self.input_std, dim=-1)
-        out = self.predict(sensors_vals, sensor_locs)
-
-        if self.training: 
-            return out, self.normalise(target, self.output_mean, self.output_std, dim=-1) # loss in normalised space
-        else:             
-            return self.denormalise(out, self.output_mean, self.output_std, dim=-1), target # physical units
+        return out
 
     @staticmethod
     def _voronoi_tessellate_2d(locations: torch.Tensor, output_size: tuple[int, int]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -161,11 +144,11 @@ class VoronoiCNN(ModelClass):
         Uses the tessellated grid indices to gather every grid point's nearest sensor window and appends the mask as the last channel.
 
         Input:
-            sensors: [batch, sequence_length, num_sensors, channels]
+            sensors: [batch, seq_len, num_sensors, channels]
             tessellated_grid_idx: [batch, x, y] each element has an integer number containing the sensor that belongs there 0-num_sensors-1
             indices_grid_idx: [batch, x, y] 1.0 where there is a sensor 0.0 elsewhere
         Output:
-            [batch, sequence_length * channels + 1, x, y]
+            [batch, seq_len * channels + 1, x, y]
         """
 
         assert(tessellated_grid_idx.shape == indices_grid_idx.shape)
@@ -173,33 +156,10 @@ class VoronoiCNN(ModelClass):
         b, seq, _, ch = sensors.shape
         _, x, y       = tessellated_grid_idx.shape
 
-        flat  = tessellated_grid_idx.flatten(1).long()                  # [batch, x*y]
-        b_idx = torch.arange(b, device=sensors.device)[:, None]         # [batch, 1] broadcasts against flat
+        flat  = tessellated_grid_idx.flatten(1).long()                      # [batch, x*y]
+        b_idx = torch.arange(b, device=sensors.device)[:, None]                   # [batch, 1] broadcasts against flat
 
-        inpt = sensors.transpose(1, 2)[b_idx, flat]                     # [batch, x*y, sequence_length, channels] every grid point's nearest sensor window
-        inpt = inpt.reshape(b, x, y, seq * ch).permute(0, 3, 1, 2)      # [batch, sequence_length * channels, x, y]
+        inpt = sensors.transpose(1, 2)[b_idx, flat]                         # [batch, x*y, seq_len, channels] every grid point's nearest sensor window
+        inpt = inpt.reshape(b, x, y, seq * ch).permute(0, 3, 1, 2)                    # [batch, seq_len * channels, x, y]
 
-        return torch.cat([inpt, indices_grid_idx.unsqueeze(1)], dim=1)      # mask appended as the last channel
-
-    def predict(self, sensor_vals, sensor_locs):
-        """
-        Tessellates the sensors onto the grid and runs the conv stack in bf16.
-
-        Input:
-            sensor_vals: [batch, seq, num_sensors, in_channels]
-            sensor_locs: [batch, num_sensors, 2] as (x, y) grid indices
-        Output:
-            [batch, x, y, out_channels]
-        """
-        tessellated_grid_idx, indices_grid_idx = VoronoiCNN._voronoi_tessellate_2d(locations=sensor_locs, output_size=self.output_size)
-        inpt = VoronoiCNN._build_input(sensor_vals, tessellated_grid_idx, indices_grid_idx)
-
-        with torch.autocast(sensor_vals.device.type, dtype=torch.bfloat16): 
-            out = self.cnn(inpt).permute(0, 2, 3, 1) 
-            # [batch, out_channels, x, y] -> [batch, x, y, out_channels]
-        
-        out = out.float() # back to fp32 so the losses compare against the fp32 target
-
-        out = self.standard_output(out, self.output_size, self.out_channels)
-
-        return out
+        return torch.cat([inpt, indices_grid_idx.unsqueeze(1)], dim=1)    # mask appended as the last channel

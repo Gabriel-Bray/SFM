@@ -12,8 +12,8 @@ import torch
 import torch.nn as nn
 from diffusers import UNet2DConditionModel
 from dataclasses import dataclass
-from SFM.models.transformer import Tokenizer
-from SFMv2.models.diffusion.abstract import DiffusionAbstract
+from SFM.models.regressive.Transformer import Tokenizer
+from SFM.models.diffusion.abstract import DiffusionAbstract
 
 # --- Developer Debug Flags ---
 debug = False

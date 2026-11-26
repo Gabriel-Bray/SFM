@@ -10,12 +10,11 @@ Authors: text = Claude Opus 5 | code = Gabriel Bray
 
 import os
 import json
+import inspect
 import torch
 import numpy as np
-import torch.nn.functional as F
-from abc import ABC, abstractmethod
+from abc import ABC
 from typing import Any, Literal
-from SFM.utils.utils import get_time
 from SFM.losses.losses import losses
 
 # --- Developer Debug Flags ---
@@ -24,14 +23,17 @@ torch.autograd.set_detect_anomaly(debug)
 
 class ModelClass(ABC, torch.nn.Module):
     """
-    Abstract base of every model (an nn.Module). A subclass implements forward, everything else is shared and losses can be overridden.
+    Abstract base of every model (an nn.Module). A subclass implements predict (or overrides forward), everything else is shared and losses can be overridden.
     """
 
+    # class level defaults read by forward, a subclass overrides them as dataclass fields or ClassVars
+    prediction_mode: str = "last"     # "last" supervises the final frame, "full" every frame
+    index_seed: int | None = None     # seeds the "rand" sensor draw in forward, None draws fresh sensors every call
+
     def __init__(self):
-        """Sets up the cache holding the sensor layout that index reuses between calls."""
-        super().__init__() 
-        # all purpose cache. 
-        self.cached = {"x_idx": None, "y_idx": None, "number_of_sensors": None, "sensor_indexing": None}
+        """The fixed sensor layout lives in the sensor_x_idx / sensor_y_idx buffers, set by static_sensor_pick / manual_sensor_pick."""
+        super().__init__()
+        self.extra_losses: dict[str, torch.Tensor] = {} # {name: scalar tensor}, refilled by predict every batch and cleared once losses reads it
         
     def __repr__(self) -> str:
         """Output: nn.Module's layer listing followed by the model's serialisable hyperparameters, as a str."""
@@ -39,7 +41,7 @@ class ModelClass(ABC, torch.nn.Module):
 
     def _get_self_params(self) -> dict[str, Any]:
         """
-        Collects the json-serialisable attributes of the model (str / float / int / bool, containers of them and the sensor cache) so a run can be reproduced.
+        Collects the json-serialisable attributes of the model (str / float / int / bool, containers of them and the cached sensor layout buffers) so a run can be reproduced.
 
         Output:
             {attribute name: value}
@@ -67,10 +69,12 @@ class ModelClass(ABC, torch.nn.Module):
             else:
                 return False
 
-        for name, value in vars(self).items():
-            if name == "cached":
-                parameters[name] = {k: v.tolist() if isinstance(v, torch.Tensor) else v for k, v in value.items()}
+        # the cached sensor layout, so the exact points are in the params json too
+        for name in ("sensor_x_idx", "sensor_y_idx"):
+            if name in self._buffers:
+                parameters[name] = self._buffers[name].tolist()
 
+        for name, value in vars(self).items():
             if isinstance(value, (str, float, int, bool)):
                 parameters[name] = value
                 
@@ -91,11 +95,10 @@ class ModelClass(ABC, torch.nn.Module):
             None
         """
         merged_params: dict[str, Any] = self._get_self_params()
-        stamp: str = get_time()
 
         os.makedirs(root_path, exist_ok=True)
-        model_pth: str = os.path.join(root_path, f"model_{stamp}.pth")
-        param_pth: str = os.path.join(root_path, f"params_{stamp}.json")
+        model_pth: str = os.path.join(root_path, f"model.pth")
+        param_pth: str = os.path.join(root_path, f"params.json")
 
         with open(param_pth, "w") as f:
             json.dump(merged_params, f, indent=4)
@@ -104,30 +107,40 @@ class ModelClass(ABC, torch.nn.Module):
         torch.save(self.state_dict(), model_pth)
         if debug: print(f"[save]: model = {model_pth}")
 
-    @abstractmethod
-    def forward(self, batch: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def set_losses(self, **loss_kwargs) -> None:
         """
-        Each model's forward pass, the only method the training loop calls, so it never needs a model's internals.
+        Picks the loss terms the model trains on, must be called before the first losses() call. The choice is stored in
+        self.loss_kwargs, so it lands in params.json with the rest of the hyperparameters.
 
         Input:
-            batch: [batch, seq_len, x, y, channels]
+            loss_kwargs: use_* switches of losses/losses.py, bool or weight (True = 1.0, False / 0.0 skips),
+                         e.g. set_losses(use_mse=True, use_spectral=0.1). Terms left out keep losses()'s defaults.
         Output:
-            a tuple whose first two items are (output, target), both [batch, x, y, out_channels]
+            None
         """
-        pass
-    
-    def losses(self, output: torch.Tensor, target: torch.Tensor, extralosses: dict = {}, **kwargs) -> tuple[list[torch.Tensor], list[str]]:
+        valid = {k for k in inspect.signature(losses).parameters if k.startswith("use_")}
+        unknown = set(loss_kwargs) - valid
+        assert(not unknown), f"[set_losses]: unknown loss terms {sorted(unknown)}, pick from {sorted(valid)}"
+        assert(all(isinstance(v, (bool, int, float)) for v in loss_kwargs.values())), "[set_losses]: every use_* must be a bool or a number"
+
+        self.loss_kwargs: dict[str, bool | float] = dict(loss_kwargs)
+        print(f"[{type(self).__name__}]: losses = {self.loss_kwargs or 'losses() defaults'}")
+        print(f"[{type(self).__name__}]: model specific losses are added by writing {{'name': scalar tensor}} to self.extra_losses on every predict pass")
+
+    def losses(self, output: torch.Tensor, target: torch.Tensor) -> tuple[list[torch.Tensor], list[str]]:
         """
-        The default training objective, handed off to losses/losses.py. A model only defines losses when it needs something else.
+        The training objective every model shares, handed off to losses/losses.py with the terms picked by set_losses
+        plus whatever predict wrote to self.extra_losses this batch. Only override it when a model truly needs a different objective.
 
         Input:
             output / target: both [batch, x, y, out_channels], as returned by forward
-            extralosses: {name: scalar tensor}, appended as they are
-            kwargs: use_* overrides of losses()
         Output:
             (list of scalar loss tensors, list of matching names)
         """
-        return losses(output, target, extra_losses=extralosses, **kwargs)
+        assert(hasattr(self, "loss_kwargs")), f"[{type(self).__name__}]: call model.set_losses(use_mse=..., ...) before training"
+
+        extra, self.extra_losses = self.extra_losses, {} # consumed, so a term from an older batch (and its freed graph) is never reused
+        return losses(output, target, extra_losses=extra, **self.loss_kwargs)
 
     @staticmethod
     def standard_output(out: torch.Tensor, output_size: tuple, out_channels: int):
@@ -265,139 +278,193 @@ class ModelClass(ABC, torch.nn.Module):
             normalized = (x * std.view(*tuple([1]*(x.ndim-1)), mean.shape[0])) + mean.view(*tuple([1]*(x.ndim-1)), mean.shape[0])
             return normalized
 
-    def set_sensor_points(self, points: torch.Tensor | np.ndarray | list, grid: tuple[int, int] | None = None) -> None:
+    def static_sensor_pick(self, method: str, output_size: tuple, number_of_sensors: int, instep: int = 1, seed: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        Custom sensor layout. Checks the points and caches them as the "manual" layout index then uses on every call.
+        Fixed sensor layout, the same points for every batch element. Stores them in the sensor_x_idx / sensor_y_idx buffers that index reads.
 
         Input:
-            points: [num_sensors, 2] as (x, y) grid indices (tensor, array or list)
-            grid: (x, y) to bounds check against, defaults to self.output_size
+            method: "midline" / "top" / "bot" (evenly spaced along x at y = y // 2 / instep / y - instep) or "rand_const" (random distinct points)
+            output_size: (x, y) grid size
+            number_of_sensors: how many sensors to place
+            instep: distance from the grid edge, must be >= 1 so x - instep and y - instep stay in bounds
+            seed: seeds the "rand_const" draw, None uses the global numpy rng
         Output:
-            None
+            x_idx, y_idx: [num_sensors] long tensors, also written to the buffers
         """
-        # custom sensor layout, cached as "manual" so index reuses it on every call
-        points = torch.as_tensor(points)
-        grid   = grid if grid is not None else getattr(self, "output_size", None)
+        x, y = output_size[0], output_size[1]
+        assert(instep >= 1), "[static_sensor_pick]: instep must be >= 1"
 
-        assert(points.ndim == 2 and points.shape[1] == 2), f"[set_sensor_points]: points must be [num_sensors, 2] as (x, y) grid indices got {tuple(points.shape)}"
-        assert(not points.is_floating_point() or (points == points.round()).all()), "[set_sensor_points]: points are grid indices, they must be whole numbers"
-        points = points.long().cpu()
+        match method:
+            case "midline":
+                x_idx = torch.linspace(instep, x - instep, number_of_sensors).long()
+                y_idx = torch.full((number_of_sensors,), y // 2, dtype=torch.long)
+            case "top":
+                x_idx = torch.linspace(instep, x - instep, number_of_sensors).long()
+                y_idx = torch.full((number_of_sensors,), instep, dtype=torch.long)
+            case "bot":
+                x_idx = torch.linspace(instep, x - instep, number_of_sensors).long()
+                y_idx = torch.full((number_of_sensors,), y - instep, dtype=torch.long)
+            case "rand_const":
+                rng = np.random.default_rng(seed) if seed is not None else np.random
+                flat_idx = torch.from_numpy(rng.choice(x * y, number_of_sensors, replace=False)).long() # distinct grid points
+                x_idx, y_idx = flat_idx // y, flat_idx % y
+            case _:
+                raise ValueError(f"[static_sensor_pick]: unknown method {method}")
 
-        assert(len(torch.unique(points, dim=0)) == len(points)), "[set_sensor_points]: the same point is listed twice"
-        assert(points.min() >= 0), "[set_sensor_points]: points must be >= 0"
-        if grid is not None:
-            assert(points[:, 0].max() < grid[0] and points[:, 1].max() < grid[1]), f"[set_sensor_points]: points must sit inside the (x, y) grid {tuple(grid)} got max {points.max(dim=0).values.tolist()}"
-        if hasattr(self, "num_sensors"):
-            assert(points.shape[0] == self.num_sensors), f"[set_sensor_points]: got {points.shape[0]} points, model was built with num_sensors = {self.num_sensors}"
+        self._set_sensor_buffers(x_idx, y_idx)
+        return x_idx, y_idx
 
-        self.cached["x_idx"] = points[:, 0]
-        self.cached["y_idx"] = points[:, 1]
-        self.cached["number_of_sensors"] = points.shape[0]
-        self.cached["sensor_indexing"] = "manual"
-        if hasattr(self, "indexing_method"): self.indexing_method = "manual"
+    @staticmethod
+    def random_sensor_pick(batch_size: int, output_size: tuple, number_of_sensors: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        New random sensor points for every batch element.
 
-        if debug: print(f"[set_sensor_points]: {points.shape[0]} manual points = {points.tolist()}")
+        Input:
+            batch_size: number of batch elements
+            output_size: (x, y) grid size
+            number_of_sensors: how many sensors per batch element
+        Output:
+            b_idx, x_idx, y_idx: [batch, num_sensors] long tensors, use as batch[b_idx, x_idx, y_idx] on a [batch, x, y, ...] tensor
+        """
+        x, y = output_size[0], output_size[1]
+
+        flat_idx = torch.argsort(torch.randn((batch_size, x * y)), dim=1)[:, :number_of_sensors] # distinct grid points, works when x or y < number_of_sensors
+        x_idx, y_idx = flat_idx // y, flat_idx % y
+        b_idx = torch.arange(batch_size)[:, None].expand(-1, number_of_sensors)
+        return b_idx, x_idx, y_idx
+
+    def manual_sensor_pick(self, sensors_pts: list | torch.Tensor, output_size: tuple) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Sensors at user given points. Stores them in the sensor_x_idx / sensor_y_idx buffers that index reads.
+
+        Input:
+            sensors_pts: [(x1, y1), (x2, y2), ...] or a [num_sensors, 2] tensor
+            output_size: (x, y) grid size, used to bounds check the points
+        Output:
+            x_idx, y_idx: [num_sensors] long tensors, also written to the buffers
+        """
+        x, y = output_size[0], output_size[1]
+        pts = torch.as_tensor(sensors_pts, dtype=torch.long)
+        assert(pts.ndim == 2 and pts.shape[1] == 2), f"[manual_sensor_pick]: points must be [num_sensors, 2], got {tuple(pts.shape)}"
+
+        x_idx, y_idx = pts[:, 0], pts[:, 1]
+        assert(((0 <= x_idx) & (x_idx < x)).all() and ((0 <= y_idx) & (y_idx < y)).all()), f"[manual_sensor_pick]: points must be inside the {x}x{y} grid"
+
+        self._set_sensor_buffers(x_idx, y_idx)
+        return x_idx, y_idx
+
+    def _set_sensor_buffers(self, x_idx: torch.Tensor, y_idx: torch.Tensor) -> None:
+        """(Re)registers the sensor_x_idx / sensor_y_idx buffers, re-registered since the number of sensors can change. Persistent, so they are in state_dict."""
+        device = self.sensor_x_idx.device if "sensor_x_idx" in self._buffers else x_idx.device # keep the device the model was moved to
+        self.register_buffer("sensor_x_idx", x_idx.to(device))
+        self.register_buffer("sensor_y_idx", y_idx.to(device))
 
     def index(self,
-              batch: torch.Tensor, 
-              number_of_sensors: int, 
-              sensor_indexing: Literal["midline", "top", "bot", "rand", "rand_const", "manual"], 
-              return_locations: bool = True, 
-              channel_slice: slice = slice(None), 
-              manual_pts: torch.Tensor = None,
-              seed: int | None = None):
+              batch: torch.Tensor,
+              number_of_sensors: int,
+              sensor_indexing: Literal["midline", "top", "bot", "rand", "rand_const", "manual"],
+              channel_slice: slice = slice(None),
+              seed: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        Samples sensor readings from a batch. "rand" draws new points for every batch element on every call, every other layout is cached and reused.
+        Samples sensor readings from a batch. "rand" draws new points for every batch element on every call,
+        every other mode only reads the sensor_x_idx / sensor_y_idx buffers, set beforehand by static_sensor_pick or manual_sensor_pick.
 
         Input:
             batch: [batch, seq_len, x, y, channels]
             number_of_sensors: how many sensors to sample
-            sensor_indexing: "midline" / "top" / "bot" (evenly spaced along x at y = y // 2 / 1 / y - 1), "rand", "rand_const" (random, then fixed) or "manual"
-            return_locations: adds "sensor_locs" to the output
+            sensor_indexing: "rand", or "midline" / "top" / "bot" / "rand_const" / "manual" (read from the buffers)
             channel_slice: the channels the sensors read
-            manual_pts: [num_sensors, 2] points for "manual", not needed after set_sensor_points
-            seed: seeds torch and the "rand_const" draw
+            seed: seeds torch before the "rand" draw
         Output:
-            {"sensors_vals": [batch, seq_len, num_sensors, ch], "target": [batch, x, y, channels] (the last timestep), "sensor_locs": [batch, num_sensors, 2]}
+            sensors_vals: [batch, seq_len, num_sensors, ch]
+            sensor_locs: [batch, num_sensors, 2] as (x, y) grid indices
         """
-        if seed is not None:
-            torch.manual_seed(seed)
-            rng = np.random.default_rng(seed=seed)
-        else:
-            rng = np.random
-
-
-        instep = 1
-        return_dict = {}
         options = ["midline", "top", "bot", "rand", "rand_const", "manual"]
-        assert(sensor_indexing in options), f"[index_input]: selected sensor mode must be in {options}"
+        assert(sensor_indexing in options), f"[index]: selected sensor mode must be in {options}"
 
-        if debug: print(f"[index_input]: instep = {instep}")
+        b, x, y = batch.shape[0], batch.shape[2], batch.shape[3]
 
-        shape = batch.shape
-        b, x, y = shape[0], shape[2], shape[3]
-
-        if debug: print(f"[index_input]: input batch = {shape}")
-        if debug: print(f"[index_input]: sensor mode = {sensor_indexing}")
+        if debug: print(f"[index]: input batch = {batch.shape}, sensor mode = {sensor_indexing}")
 
         if sensor_indexing == "rand":
-            flat_idx = torch.argsort(torch.randn((b, x * y)), dim = 1)[:, :number_of_sensors] # distinct grid points, works when x or y < number_of_sensors
-            x_idx, y_idx = flat_idx // y, flat_idx % y
-            b_idx = torch.arange(b)[:, None].expand(-1, number_of_sensors)
-
-            batch_perm = batch.permute(0, 2, 3, 1, 4) # permutes to [batch, x, y, seqlen, channels]
-            sensors = batch_perm[b_idx, x_idx, y_idx][..., channel_slice].transpose(1, 2) # advanced indexing replaced dim0-2 with [batch, num_sensors] then becomes fully [batch, num_sensors, seq_len, channels] - permute -> [batch, seq_len, num_sensors, channels]
+            if seed is not None: torch.manual_seed(seed)
+            b_idx, x_idx, y_idx = self.random_sensor_pick(b, (x, y), number_of_sensors)
+            batch_perm = batch.permute(0, 2, 3, 1, 4) # [batch, x, y, seq_len, channels]
+            sensors = batch_perm[b_idx, x_idx, y_idx][..., channel_slice].transpose(1, 2) # indexing gives [batch, num_sensors, seq_len, ch] -> [batch, seq_len, num_sensors, ch]
             locs = torch.stack([x_idx, y_idx], dim=-1)
-        
+
         else:
-            if None not in [self.cached["x_idx"], self.cached["y_idx"], self.cached["number_of_sensors"], self.cached["sensor_indexing"]] and number_of_sensors == self.cached["number_of_sensors"] and sensor_indexing == self.cached["sensor_indexing"]:
-                x_idx = self.cached["x_idx"]
-                y_idx = self.cached["y_idx"]
-            else:
-                match sensor_indexing:
-                    case "midline":
-                        x_idx = torch.linspace(0 + instep, x - instep, number_of_sensors).long()
-                        y_idx = torch.tensor([y//2]*number_of_sensors)
-                    case "top":
-                        x_idx = torch.linspace(0 + instep, x - instep, number_of_sensors).long()
-                        y_idx = torch.tensor([0 + instep]*number_of_sensors)
-                    case "bot":
-                        x_idx = torch.linspace(0 + instep, x - instep, number_of_sensors).long()
-                        y_idx = torch.tensor([y - instep]*number_of_sensors)
-                    case "rand_const":
-                        flat_idx = torch.from_numpy(rng.choice(x * y, number_of_sensors, replace=False))
-                        x_idx, y_idx = flat_idx // y, flat_idx % y
-                    case "manual":
-                        assert(manual_pts is not None), "[index_input]: manual needs points, call set_sensor_points(points) first or pass manual_pts"
-                        self.set_sensor_points(manual_pts, grid=(x, y))
-                        x_idx = self.cached["x_idx"]
-                        y_idx = self.cached["y_idx"]
-                        assert(x_idx.shape[0] == number_of_sensors), f"[index_input]: got {x_idx.shape[0]} manual points for number_of_sensors = {number_of_sensors}"
+            assert("sensor_x_idx" in self._buffers), f"[index]: \"{sensor_indexing}\" reads the cached sensors, call static_sensor_pick / manual_sensor_pick first"
+            x_idx, y_idx = self.sensor_x_idx, self.sensor_y_idx
 
-                self.cached["x_idx"] = x_idx
-                self.cached["y_idx"] = y_idx
-                self.cached["number_of_sensors"] = number_of_sensors
-                self.cached["sensor_indexing"] = sensor_indexing
-
-            sensors = batch[:, :, x_idx, y_idx, channel_slice]
+            sensors = batch[:, :, x_idx, y_idx, channel_slice] # [batch, seq_len, num_sensors, ch]
             locs = torch.stack([x_idx, y_idx], dim=-1).unsqueeze(0).expand(b, number_of_sensors, 2)
 
-        return_dict["sensors_vals"] = sensors
-        return_dict["target"] = batch[:, -1]
+        locs = locs.to(batch.device)
 
-        if debug:
-            print(f"[index_input]: sensors = {sensors.shape}")
-            print(f"[index_input]: target = {return_dict["target"].shape}")
+        if debug: print(f"[index]: sensors = {sensors.shape}, locs = {locs.shape}")
 
-        if return_locations: 
-            return_dict["sensor_locs"] = locs.to(batch.device)
+        return sensors, locs
+
+    def forward(self, batch: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        The shared sensor -> field forward pass, the only method the training loop calls. Samples the sensors and, when normalize_outputs,
+        normalises them with the running stats (updated in training only), then hands them to the subclass's predict(sensors_vals, sensors_locs).
+        Expects the subclass to define output_size, seq_len, in_channels, out_channels, num_sensors, indexing_method, normalize_outputs, momentum.
+
+        Input:
+            batch: [batch, seq_len, x, y, out_channels]
+        Output:
+            (output, target): both [batch, x, y, out_channels], normalised in training, physical in eval.
+            With prediction_mode "full" both are [batch, seq_len, x, y, out_channels] in training (and when not normalize_outputs), the last frame in eval.
+        """
+        self.extra_losses = {} # predict refills it for this batch
+        batch = self.standard_input(batch, self.output_size, self.seq_len, self.out_channels)
+        # [batch, seq, numsens, channels], [batch, numsens, 2]
+        sensors_vals, sensors_locs = self.index(batch,
+                                                number_of_sensors=self.num_sensors,
+                                                sensor_indexing=self.indexing_method,
+                                                channel_slice=slice(0, self.in_channels, None),
+                                                seed=self.index_seed)
+
+        target = batch if self.prediction_mode == "full" else batch[:, -1] # every frame supervised, or [batch, x, y, channels] the last timestep
+
+        if not self.normalize_outputs:
+            out = self.predict(sensors_vals, sensors_locs)
+            return out, target
+
+        # stats only move in training, but the sensors are normalised in both modes so eval sees the same input scale
+        if self.training:
+            self.update_running_stats(sensors_vals, self.in_channels, self.out_channels, self.momentum)
 
             if debug:
-                print(f"[index_input]: sensor locations = {locs.shape}")
-                print(f"[index_input]: locs = {locs}")
+                print(f"[{type(self).__name__}]: momentum = {self.momentum}")
+                print(f"[{type(self).__name__}]: input mean = {self.input_mean}, output mean = {self.output_mean}")
+                print(f"[{type(self).__name__}]: input std = {self.input_std},   output std = {self.output_std}")
 
-        return return_dict
-        
+        sensors_vals = self.normalise(sensors_vals, self.input_mean, self.input_std, dim=-1)
+        out = self.predict(sensors_vals, sensors_locs)
+
+        if self.training:
+            return out, self.normalise(target, self.output_mean, self.output_std, dim=-1) # loss in normalised space
+        elif self.prediction_mode == "full":
+            return self.denormalise(out, self.output_mean, self.output_std, dim=-1)[:, -1], target[:, -1] # physical units, last frame
+        else:
+            return self.denormalise(out, self.output_mean, self.output_std, dim=-1), target # physical units
+
+    #! sudo abstract method
+    def predict(self, sensors_vals: torch.Tensor, sensors_locs: torch.Tensor) -> torch.Tensor:
+        """
+        The model itself, called by forward. Models that override forward (e.g. diffusion) need not implement it.
+
+        Input:
+            sensors_vals: [batch, seq_len, num_sensors, in_channels]
+            sensors_locs: [batch, num_sensors, 2]
+        Output:
+            [batch, x, y, out_channels] (or [batch, seq_len, x, y, out_channels] with prediction_mode "full")
+        """
+        raise NotImplementedError(f"[{type(self).__name__}]: implement predict, or override forward")
+
     @property
     def params_device(self):
         """Output: the torch.device the model's parameters live on."""

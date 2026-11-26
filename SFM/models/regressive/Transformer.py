@@ -11,10 +11,10 @@ Globals:
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from SFMv2.models.abstract import ModelClass
+from SFM.models.abstract import ModelClass
 from typing import ClassVar
 from dataclasses import dataclass
-from SFM.models.fourierEncoder import fourierEncoder
+from SFM.model_helpers.FourierEncoder import FourierEncoder
 
 # --- Developer Debug Flags ---
 debug = False
@@ -167,12 +167,12 @@ class Tokenizer(nn.Module):
         self.output_size    = output_size
         self.latent_size    = latent_size
 
-        self.fourierEmbedding = fourierEncoder(features, d_model, 8, norm_to_max=norm_to_max)
+        self.fourierEmbedding = FourierEncoder(features, d_model, 8, norm_to_max=norm_to_max)
         
         if share_embedder:
             self.queriesfourierEmbedding = self.fourierEmbedding
         else:
-            self.queriesfourierEmbedding = fourierEncoder(features, d_model, num_frequencies=8, norm_to_max=norm_to_max)
+            self.queriesfourierEmbedding = FourierEncoder(features, d_model, num_frequencies=8, norm_to_max=norm_to_max)
 
         self.tokenizer = nn.Linear(input_ch, d_model)
 

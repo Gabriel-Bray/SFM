@@ -154,7 +154,7 @@ def _compute_jpdf(A:     np.ndarray,
 
     return H, xedges, yedges
 
-def specific_spectra_plot(sigs:      list | np.ndarray,
+def fancy_spectra_plot(sigs:      list | np.ndarray,
                           labels:    list,
                           title:     str   = "PSD",
                           frequency: int   = 40000,

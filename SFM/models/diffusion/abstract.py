@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 from diffusers import DDPMScheduler, DDIMScheduler
 from dataclasses import dataclass
-from SFMv2.models.abstract import ModelClass
+from SFM.models.abstract import ModelClass
 
 # --- Developer Debug Flags ---
 debug = False
@@ -34,7 +34,7 @@ class DiffusionAbstract(ModelClass):
         num_train_timesteps: diffusion steps of the training schedule
         num_inference_timesteps: DDIM steps at inference
         dropout: dropout of the subclass's network
-        tokenizer_mode: "sequence" or "point" sensor tokens (Tokenizer, transformer.py)
+        tokenizer_mode: "sequence" or "point" sensor tokens (Tokenizer, Transformer.py)
         momentum: momentum of the running stats
     """
     #! subclasses append their own fields after these, so every field past device needs a default

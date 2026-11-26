@@ -10,9 +10,9 @@ import tqdm
 import torch
 import torch.nn as nn
 from diffusers.models.embeddings import Timesteps, TimestepEmbedding
-from SFMv2.models.diffusion.abstract import DiffusionAbstract
+from SFM.models.diffusion.abstract import DiffusionAbstract
 from dataclasses import dataclass
-from SFM.models.transformer import PatchConvHeadTranspose, PatchConvHead, Tokenizer
+from SFM.models.regressive.Transformer import PatchConvHeadTranspose, PatchConvHead, Tokenizer
 
 # --- Developer Debug Flags ---
 debug = False

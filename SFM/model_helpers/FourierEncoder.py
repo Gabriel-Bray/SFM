@@ -1,5 +1,5 @@
 """
-fourierEncoder: embeds low dimensional features (e.g. sensor coordinates) with sin / cos fourier features followed by an MLP.
+FourierEncoder: embeds low dimensional features (e.g. sensor coordinates) with sin / cos fourier features followed by an MLP.
 
 Globals:
     - debug: when True, checks the inputs on every encode call (not just the first) and turns on autograd anomaly detection
@@ -7,13 +7,12 @@ Globals:
 import math
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 # --- Developer Debug Flags ---
 debug = False
 torch.autograd.set_detect_anomaly(debug)
 
-class fourierEncoder(nn.Module):
+class FourierEncoder(nn.Module):
     """Fourier feature embedding: features -> (raw, sin, cos at every frequency) -> two layer SiLU MLP."""
     def __init__(self, features: int, embed_dim: int, num_frequencies: int = 8, norm_to_max: float = None, mode: str = "add"):
         """
@@ -61,11 +60,11 @@ class fourierEncoder(nn.Module):
         Input:
             features: [..., features]
         """
-        assert(features.ndim != 1), f"[fourierEncoder]: Please unflatten features! Shape: {features.shape}"
+        assert(features.ndim != 1), f"[FourierEncoder]: Please unflatten features! Shape: {features.shape}"
         assert(features.shape[-1] == self.features)
         assert((features >= 0.0).all()), f"Got min: {features.min()}, features shape: {features.shape}"
         if self.norm_to_max:
-            assert((features <= self.norm_to_max).all()), f"[fourierEncoder]: specified norm_to_max as {self.norm_to_max}, got value larger in tensor {features.max()}"        
+            assert((features <= self.norm_to_max).all()), f"[FourierEncoder]: specified norm_to_max as {self.norm_to_max}, got value larger in tensor {features.max()}"        
 
     def encode(self, features: torch.Tensor):
         """
@@ -133,30 +132,3 @@ class fourierEncoder(nn.Module):
         encoded_flat = self.mlp(sinusoidal_feats_flat)
 
         return encoded_flat.view(*features.shape[:-1], self.embed_dim)
-
-    def passthrough(self, input_tensor: torch.Tensor, features: torch.Tensor):
-        """
-        Adds the embedding of features to input_tensor and decodes both back out of the sum, with the loss that keeps them recoverable.
-
-        Input:
-            input_tensor: [..., embed_dim]
-            features: [..., features]
-        Output:
-            (output_tensor [..., embed_dim], pred_features [..., features], pred_input_tensor [..., embed_dim], loss)
-            loss = summed squared error of both reconstructions + mean square of the embedding
-        """
-        assert(input_tensor.shape == features.shape[:-1] + (self.embed_dim,))
-        
-        embedding       = self.forward(features)
-        output_tensor   = embedding + input_tensor
-
-        pred_features   = self.feats_decoder(output_tensor.flatten(1, -2)).view_as(features)*self.norm_to_max
-        features_loss   = ((features.flatten() - pred_features.flatten())**2).sum()
-
-        pred_input_tensor = self.orig_decoder(output_tensor.flatten(1, -2)).view_as(input_tensor)
-        orig_loss       = ((input_tensor.flatten() - pred_input_tensor.flatten())**2).sum()
-
-        # Scale loss forces model to not overexpand scale, forces to minimum nessesary. Never allow scale loss to exceed orig_loss or features_loss
-        scale_loss      = (embedding**2).mean()
-        
-        return output_tensor, pred_features, pred_input_tensor, features_loss + orig_loss + scale_loss

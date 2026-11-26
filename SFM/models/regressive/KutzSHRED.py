@@ -10,7 +10,7 @@ Authors: text = Claude Opus 5 | code = Gabriel Bray
 import torch
 import pyshred as ps
 from dataclasses import dataclass, field
-from SFMv2.models.abstract import ModelClass
+from SFM.models.abstract import ModelClass
 
 # --- Developer Debug Flags ---
 debug = False
