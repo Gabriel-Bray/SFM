@@ -10,7 +10,7 @@ Authors: text = Claude Opus 5 | code = Gabriel Bray
 import torch
 import pyshred as ps
 from dataclasses import dataclass, field
-from SFM.models.abstract import ModelClass
+from SFMv2.models.abstract import ModelClass
 
 # --- Developer Debug Flags ---
 debug = False
@@ -54,6 +54,7 @@ class KutzSHRED(ModelClass):
     def __post_init__(self) -> None:
         """Builds the pyshred lstm (with layernorm) and mlp, and initialises them for num_sensors * in_channels inputs and a flattened field output."""
         super().__init__()
+        if self.indexing_method not in ("rand", "manual"): self.static_sensor_pick(self.indexing_method, self.output_size, self.num_sensors) # fixed layouts live in the sensor buffers, "manual" needs model.manual_sensor_pick(pts, output_size) after construction
 
         self.flattened_output_size: int = self.output_size[0] * self.output_size[1] * self.out_channels
 
@@ -64,41 +65,6 @@ class KutzSHRED(ModelClass):
         self.model.sequence.initialize(input_size=self.num_sensors * self.in_channels, lags=self.seq_len, decoder_type=type(self.model.decoder).__name__)
         self.model.decoder.initialize(input_size=self.hidden_size, output_size=self.flattened_output_size)
         self.model.to(self.device)
-
-    def forward(self, batch):
-        """
-        Samples the sensors and, when normalize_outputs, normalises them with the running stats (updated in training only).
-
-        Input:
-            batch: [batch, seq_len, x, y, out_channels]
-        Output:
-            (output, target): both [batch, x, y, out_channels], normalised in training, physical in eval
-        """
-        batch        = self.standard_input(batch, self.output_size, self.seq_len, self.out_channels)
-        return_dict  = self.index(batch, self.num_sensors, self.indexing_method, return_locations=False, channel_slice=slice(0, self.in_channels, None))
-        sensors_vals = return_dict["sensors_vals"]   # [batch, seq, numsens, channels]
-        target       = return_dict["target"]         # [batch, x, y, channels]
-
-        if not self.normalize_outputs:
-            out = self.predict(sensors_vals)
-            return out, target
-
-        # stats only move in training, but the sensors are normalised in both modes so eval sees the same input scale
-        if self.training:
-            self.update_running_stats(sensors_vals, self.in_channels, self.out_channels, self.momentum)
-
-            if debug:
-                print(f"[{type(self).__name__}]: momentum = {self.momentum}")
-                print(f"[KutzSHRED]: input mean = {self.input_mean}, output mean = {self.output_mean}")
-                print(f"[KutzSHRED]: input std = {self.input_std}, output std = {self.output_std}")
-
-        sensors_vals = self.normalise(sensors_vals, self.input_mean, self.input_std, dim=-1)
-        out = self.predict(sensors_vals)
-
-        if self.training:
-            return out, self.normalise(target, self.output_mean, self.output_std, dim=-1) # loss in normalised space
-        else:
-            return self.denormalise(out, self.output_mean, self.output_std, dim=-1), target # physical units
 
     def predict(self, sensors_vals: torch.Tensor, sensors_locs: torch.Tensor | None = None) -> torch.Tensor:
         """

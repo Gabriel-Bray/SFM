@@ -9,9 +9,8 @@ Globals:
 import tqdm
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from diffusers.models.embeddings import Timesteps, TimestepEmbedding
-from SFM.models.diffusionUNET import DiffusionAbstract
+from SFMv2.models.diffusion.abstract import DiffusionAbstract
 from dataclasses import dataclass
 from SFM.models.transformer import PatchConvHeadTranspose, PatchConvHead, Tokenizer
 
