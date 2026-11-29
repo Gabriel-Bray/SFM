@@ -55,7 +55,7 @@ def train(
     loss_weights:            list | None              = None,
     loss_names:              list | None              = None,
     scheduler_warmup_epochs: int | float | str | None = "default",
-    grad_tracking_frequency: int                      = 10,
+    grad_tracking_frequency: int                      = 100,
     awd_min_weight:          float                    = 1e-3,
     awd_max_weight:          float                    = 1e3,
     ) -> torch.nn.Module:
@@ -128,23 +128,45 @@ def train(
 
     print(f"[Training]: to stop at the end of the current epoch | touch {stop_file}")
 
-    def standard_closure(batch):
-        out  = model.forward(batch)     #! (prediction, target, ...)
-        loss = model.losses(*out[:2])
+    def standard_closure(batch, net=model):
+        out  = net.forward(batch)       #! (prediction, target, ...)
+        loss = net.losses(*out[:2])
         return loss
+
+    # per batch scalars stay on the device and are written to tensorboard once per epoch: a .item() per scalar per batch
+    # stalled the gpu queue every step (4+ syncs per batch, plus error_if_nonfinite)
+    pending_scalars: list[tuple[str, torch.Tensor | float, int]] = []
+
+    def _flush_scalars():
+        by_device: dict[torch.device, list[int]] = {} # one host copy per device
+        for i, (_, v, _) in enumerate(pending_scalars):
+            if isinstance(v, torch.Tensor): by_device.setdefault(v.device, []).append(i)
+
+        for idx in by_device.values():
+            values = torch.stack([pending_scalars[i][1].detach().float().reshape(()) for i in idx]).cpu().tolist()
+            for i, f in zip(idx, values):
+                pending_scalars[i] = (pending_scalars[i][0], f, pending_scalars[i][2])
+        for tag, value, step in pending_scalars:
+            writer.add_scalar(tag, value, step)
+        pending_scalars.clear()
 
     for epoch in epoch_bar:
 
         # --- train ---
         model.train()
 
-        total_train_loss = 0.0
+        total_train_loss = torch.zeros((), device=device)
         for batch in train_loader:
             batch, = move_to_device(device, batch)
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
+
+            # gradient tracking batches run the eager model underneath (same parameters / buffers): autograd.grad(retain_graph=True)
+            # through a compiled backward is rejected, and these are only every grad_tracking_frequency batches
+            grad_step = global_counter % grad_tracking_frequency == 0
+            net       = uncompiled_model if grad_step else model
 
             if closure is None:
-                loss = standard_closure(batch)
+                loss = standard_closure(batch, net)
             else:
                 loss = closure(batch)
 
@@ -154,44 +176,51 @@ def train(
                 names = loss_names or returned_names or [str(i) for i in range(len(loss))]
                 assert(len(names) == len(loss)), f"[Training]: got {len(loss)} loss terms but {len(names)} loss_names"
 
-                if global_counter % grad_tracking_frequency == 0:
+                if grad_step:
                     grads, norms = _per_loss_grads(params, loss)
                     cosine_sims  = _cos_similarities(grads)
+                    del grads
 
                     for name, n in zip(names, norms):
-                        writer.add_scalar(f"GradNorm/{name}", n.item(), global_counter)
+                        pending_scalars.append((f"GradNorm/{name}", n, global_counter))
 
                     i, j = torch.triu_indices(len(loss), len(loss), offset=1)
                     for a, b in zip(i.tolist(), j.tolist()):
-                        writer.add_scalar(f"GradCos/{names[a]}_vs_{names[b]}", cosine_sims[a, b].item(), global_counter)
+                        pending_scalars.append((f"GradCos/{names[a]}_vs_{names[b]}", cosine_sims[a, b], global_counter))
 
                     if use_awd:
                         weights = _awd_weights(norms, awd_min_weight, awd_max_weight)
                         for name, w in zip(names, weights):
-                            writer.add_scalar(f"AWDWeight/{name}", w, global_counter)
+                            pending_scalars.append((f"AWDWeight/{name}", w, global_counter))
 
                 if weights is not None:
                     assert(len(weights) == len(loss)), f"[Training]: got {len(loss)} loss terms but {len(weights)} weights"
 
             loss = _weighted_sum(loss, weights)
 
-            total_train_loss += loss.item()
+            total_train_loss += loss.detach()
             loss.backward()
-            grad = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0, error_if_nonfinite=True)
+            grad = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
             scheduler.step()
             global_counter += 1
 
-            writer.add_scalar("TrainLoss", loss.item(), global_counter)
-            writer.add_scalar("OverallGradientNorm", grad.item(), global_counter)
-            writer.add_scalar("MomentumNorm", _get_optimizer_mom(optimizer).item(), global_counter)
-            writer.add_scalar("LearningRate", scheduler.get_last_lr()[0], global_counter)
+            pending_scalars.append(("TrainLoss",           loss.detach(),                 global_counter))
+            pending_scalars.append(("OverallGradientNorm", grad.detach(),                 global_counter))
+            pending_scalars.append(("MomentumNorm",        _get_optimizer_mom(optimizer), global_counter))
+            pending_scalars.append(("LearningRate",        scheduler.get_last_lr()[0],    global_counter))
+
+        # once per epoch instead of error_if_nonfinite every batch
+        total_train_loss = total_train_loss.item()
+        _flush_scalars()
+        if not torch.isfinite(torch.tensor(total_train_loss)):
+            raise RuntimeError(f"[Training]: non-finite train loss in epoch {epoch}")
 
         writer.add_scalar("Loss/train", total_train_loss / len(train_loader), epoch)
 
         # --- validation ---
         model.eval()
-        total_val_loss = 0.0
+        total_val_loss = torch.zeros((), device=device)
         with torch.no_grad():
             for batch in validation_loader:
                 batch, = move_to_device(device, batch)
@@ -202,9 +231,9 @@ def train(
                     val_loss = closure(batch)
 
                 val_loss, _ = _split_loss(val_loss)
-                total_val_loss += _weighted_sum(val_loss, weights).item()
+                total_val_loss += _weighted_sum(val_loss, weights).detach()
 
-        epoch_val_loss = total_val_loss / len(validation_loader)
+        epoch_val_loss = total_val_loss.item() / len(validation_loader)
         writer.add_scalar("Loss/val", epoch_val_loss, epoch)
 
         # --- checkpoint / early stopping ---
@@ -220,6 +249,7 @@ def train(
                         "optimizer_state_dict":  optimizer.state_dict(),
                         "scheduler_state_dict":  scheduler.state_dict(),
                         "loss_weights":          weights,
+                        "model_info":            uncompiled_model.model_info() if hasattr(uncompiled_model, "model_info") else None,
                     }, checkpoint_path)
         else:
             patience_counter += 1
@@ -295,19 +325,20 @@ def _get_optimizer_mom(optimizer: torch.optim.Optimizer) -> torch.Tensor:
     has_momentum = any(group.get("momentum", 0) > 0 or "betas" in group for group in optimizer.param_groups)
     if not has_momentum: return torch.tensor(float("nan"))
 
-    norms = []
+    bufs = []
 
     for group in optimizer.param_groups:
         for p in group['params']:
             state   = optimizer.state.get(p, {})
             mom_buf = state.get('momentum_buffer', state.get('exp_avg'))
             if mom_buf is not None:
-                norms.append(torch.linalg.vector_norm(mom_buf))
+                bufs.append(mom_buf)
 
     # no buffers yet (before the first optimizer step, or an optimizer without momentum)
-    if len(norms) == 0: return torch.tensor(0.0)
+    if len(bufs) == 0: return torch.tensor(0.0)
 
-    return torch.linalg.vector_norm(torch.stack(norms))
+    # one fused kernel for every per-buffer norm, left on device (the caller syncs once per epoch)
+    return torch.linalg.vector_norm(torch.stack(torch._foreach_norm(bufs))).detach()
 
 def _cos_similarities(grads: list[torch.Tensor]) -> torch.Tensor:
     # [n_losses, n_losses] cosine similarity between the flat per-loss gradients

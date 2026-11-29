@@ -2,6 +2,10 @@
 """
 ModelClass: the abstract base every model inherits, holding the shared save / loss / reshape / normalisation / sensor sampling plumbing.
 
+Loading a saved model:
+    >>> from SFM.models.abstract import ModelClass
+    >>> model = ModelClass.load("runs/shred_01")   # folder with model.pth + params.json (save) or checkpoint.pth (fit)
+
 Globals:
     - debug: when True, prints save / indexing traffic and turns on autograd anomaly detection
 
@@ -34,6 +38,20 @@ class ModelClass(ABC, torch.nn.Module):
         """The fixed sensor layout lives in the sensor_x_idx / sensor_y_idx buffers, set by static_sensor_pick / manual_sensor_pick."""
         super().__init__()
         self.extra_losses: dict[str, torch.Tensor] = {} # {name: scalar tensor}, refilled by predict every batch and cleared once losses reads it
+
+        # the dataclass fields are already on self, so the running stats exist from construction. created lazily inside a compiled forward
+        # they became cudagraph owned outputs and were overwritten on the next run ("accessing tensor output of CUDAGraphs that has been overwritten").
+        # existing at construction also lets a fresh model load a saved state dict strictly
+        if isinstance(getattr(self, "in_channels", None), int) and isinstance(getattr(self, "out_channels", None), int):
+            self._register_running_stats(self.in_channels, self.out_channels)
+
+    def _register_running_stats(self, in_channels: int, out_channels: int, device: torch.device | str | None = None) -> None:
+        """Registers the input / output running mean and mean square buffers (identity stats) and the seen_batches counter."""
+        self.register_buffer("input_running_mean",          torch.zeros(in_channels,  device=device))
+        self.register_buffer("input_running_square_mean",   torch.ones(in_channels,   device=device))
+        self.register_buffer("output_running_mean",         torch.zeros(out_channels, device=device))
+        self.register_buffer("output_running_square_mean",  torch.ones(out_channels,  device=device))
+        self.register_buffer("seen_batches",                torch.zeros((), dtype=torch.long, device=device))
         
     def __repr__(self) -> str:
         """Output: nn.Module's layer listing followed by the model's serialisable hyperparameters, as a str."""
@@ -95,6 +113,7 @@ class ModelClass(ABC, torch.nn.Module):
             None
         """
         merged_params: dict[str, Any] = self._get_self_params()
+        merged_params["_model_info"] = self.model_info() # what ModelClass.load rebuilds from
 
         os.makedirs(root_path, exist_ok=True)
         model_pth: str = os.path.join(root_path, f"model.pth")
@@ -106,6 +125,101 @@ class ModelClass(ABC, torch.nn.Module):
 
         torch.save(self.state_dict(), model_pth)
         if debug: print(f"[save]: model = {model_pth}")
+
+    def model_info(self) -> dict[str, Any]:
+        """
+        Json safe recipe to rebuild the model: its class / module, the dataclass init fields and the picked losses.
+        save() writes it into params.json and train() into checkpoint.pth, ModelClass.load reads it back.
+
+        Output:
+            {"class", "module", "init_kwargs", "tuple_kwargs", "skipped_kwargs", "loss_kwargs"}
+        """
+        import dataclasses
+        kwargs, tuples, skipped = {}, [], []
+
+        names = [f.name for f in dataclasses.fields(self) if f.init] if dataclasses.is_dataclass(self) else []
+        for k in names:
+            v = getattr(self, k)
+            if isinstance(v, torch.device): v = str(v)
+            if isinstance(v, tuple):
+                tuples.append(k)
+                v = list(v)
+            try:
+                json.dumps(v)
+                kwargs[k] = v
+            except TypeError:
+                skipped.append(k) # pass these to load(**overrides)
+
+        return {"class": type(self).__name__, "module": type(self).__module__, "init_kwargs": kwargs,
+                "tuple_kwargs": tuples, "skipped_kwargs": skipped, "loss_kwargs": getattr(self, "loss_kwargs", None)}
+
+    @classmethod
+    def load(cls, path: str, device: torch.device | str | None = None, strict: bool = True, **overrides) -> "ModelClass":
+        """
+        Rebuilds a saved model and loads its weights, in eval mode with its losses and sensor layout restored.
+
+        Input:
+            path: a folder holding model.pth + params.json (from save) or checkpoint.pth (from train), or one of those .pth files
+            device: where to build it, default get_device()
+            strict: forwarded to load_state_dict
+            overrides: replace / fill any init field (e.g. ones listed in skipped_kwargs)
+        Output:
+            the model. ModelClass.load picks the class from the saved info, SHRED.load(path) forces that class
+            (needed for a params.json saved before model_info existed)
+        """
+        import importlib
+        from SFM.utils.utils import get_device
+
+        device = device if device is not None else get_device()
+
+        if os.path.isdir(path):
+            path = os.path.join(path, "model.pth") if os.path.isfile(os.path.join(path, "model.pth")) else os.path.join(path, "checkpoint.pth")
+        assert(os.path.isfile(path)), f"[load]: no model file at {path}"
+
+        blob       = torch.load(path, map_location=device, weights_only=False)
+        state_dict = blob["model_state_dict"] if isinstance(blob, dict) and "model_state_dict" in blob else blob
+        info       = blob.get("model_info") if isinstance(blob, dict) else None
+        params     = None
+
+        if info is None:
+            sidecar = os.path.join(os.path.dirname(path), "params.json")
+            if os.path.isfile(sidecar):
+                with open(sidecar) as f: params = json.load(f)
+                info = params.get("_model_info")
+
+        # --- class ---
+        if cls is not ModelClass:
+            model_cls = cls
+        else:
+            assert(info is not None), f"[load]: {path} has no model_info (saved before it existed), call it on the class instead, e.g. SHRED.load(path)"
+            model_cls = getattr(importlib.import_module(info["module"]), info["class"])
+
+        # --- init kwargs ---
+        accepted = inspect.signature(model_cls).parameters
+        if info is not None:
+            kwargs = dict(info["init_kwargs"])
+            for k in info.get("tuple_kwargs", []):
+                if k in kwargs: kwargs[k] = tuple(kwargs[k])
+            loss_kwargs = info.get("loss_kwargs")
+        else:
+            assert(params is not None), f"[load]: {path} has no model_info and no params.json beside it, pass every init field as overrides"
+            kwargs = {k: (tuple(v) if k == "output_size" else v) for k, v in params.items() if k in accepted}
+            loss_kwargs = params.get("loss_kwargs")
+
+        if "device" in accepted: kwargs["device"] = device
+        kwargs.update(overrides)
+        model = model_cls(**kwargs).to(device)
+
+        # compiled models save under _orig_mod., and "manual" layouts only get their sensor buffers after construction
+        state_dict = {k.removeprefix("_orig_mod."): v for k, v in state_dict.items()}
+        if "sensor_x_idx" in state_dict and "sensor_x_idx" not in model._buffers:
+            model._set_sensor_buffers(state_dict["sensor_x_idx"], state_dict["sensor_y_idx"])
+        model.load_state_dict(state_dict, strict=strict)
+
+        if loss_kwargs is not None: model.loss_kwargs = dict(loss_kwargs)
+
+        print(f"[load]: {model_cls.__name__} from {path}")
+        return model.eval()
 
     def set_losses(self, **loss_kwargs) -> None:
         """
@@ -177,7 +291,8 @@ class ModelClass(ABC, torch.nn.Module):
 
     def update_running_stats(self, input: torch.Tensor, in_channels: int, out_channels: int, momentum: float):
         """
-        EMA of the per channel sensor mean / mean square. The buffers are created on the first call (momentum is 1.0 then).
+        EMA of the per channel sensor mean / mean square, the first batch gets weight 1.0 (seen_batches == 0) so the average starts at it.
+        The buffers are registered in __init__, so torch.compile never traces a register_buffer.
         The output stats copy the first min(in_channels, out_channels) input channels, the rest stay identity (mean 0, std 1).
 
         Input:
@@ -190,22 +305,23 @@ class ModelClass(ABC, torch.nn.Module):
         assert(input.ndim == 4) # [batch, sequence, num_sensors, channels]
         assert(input.shape[-1] == in_channels)
 
-        # create buffers if not exist already.
-        if not {"input_running_mean", "input_running_square_mean", "output_running_mean", "output_running_square_mean", "seen_batches"} <= self._buffers.keys():
-            self.register_buffer("input_running_mean", torch.zeros(in_channels, device=self.params_device))
-            self.register_buffer("input_running_square_mean", torch.ones(in_channels, device=self.params_device))
-            self.register_buffer("output_running_mean", torch.zeros(out_channels, device=self.params_device))
-            self.register_buffer("output_running_square_mean", torch.ones(out_channels, device=self.params_device))
-            self.register_buffer("seen_batches", torch.zeros((), dtype=torch.long, device=self.params_device))
-            momentum = 1.0 # this forces the starting avarage value to be of the first sample, to prevent blow up.
+        # fallback for a model without int in_channels / out_channels at construction (eager only)
+        if "seen_batches" not in self._buffers:
+            self._register_running_stats(in_channels, out_channels, device=input.device)
 
-        self.input_running_mean.lerp_(torch.mean(input, dim=(0, 1, 2)), momentum)
-        self.input_running_square_mean.lerp_(torch.mean(input**2, dim=(0, 1, 2)), momentum)
+        with torch.no_grad():
+            # a tensor weight instead of a python branch on seen_batches keeps this one graph under torch.compile
+            weight = torch.where(self.seen_batches == 0, 1.0, momentum).to(input.dtype)
+            x = input.detach()
 
-        # output channels without a sensor keep mean 0 / std 1 (identity)
-        k = min(in_channels, out_channels)
-        self.output_running_mean[:k].copy_(self.input_running_mean[:k])
-        self.output_running_square_mean[:k].copy_(self.input_running_square_mean[:k])
+            self.input_running_mean.lerp_(torch.mean(x, dim=(0, 1, 2)), weight)
+            self.input_running_square_mean.lerp_(torch.mean(x**2, dim=(0, 1, 2)), weight)
+            self.seen_batches.add_(1)
+
+            # output channels without a sensor keep mean 0 / std 1 (identity)
+            k = min(in_channels, out_channels)
+            self.output_running_mean[:k].copy_(self.input_running_mean[:k])
+            self.output_running_square_mean[:k].copy_(self.input_running_square_mean[:k])
 
     @staticmethod
     def std(running_mean, running_square_mean, eps=1e-5) -> torch.Tensor:
@@ -315,7 +431,7 @@ class ModelClass(ABC, torch.nn.Module):
         return x_idx, y_idx
 
     @staticmethod
-    def random_sensor_pick(batch_size: int, output_size: tuple, number_of_sensors: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def random_sensor_pick(batch_size: int, output_size: tuple, number_of_sensors: int, generator: torch.Generator | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
         New random sensor points for every batch element.
 
@@ -323,12 +439,13 @@ class ModelClass(ABC, torch.nn.Module):
             batch_size: number of batch elements
             output_size: (x, y) grid size
             number_of_sensors: how many sensors per batch element
+            generator: optional seeded torch.Generator for a repeatable draw (the global rng is left alone)
         Output:
             b_idx, x_idx, y_idx: [batch, num_sensors] long tensors, use as batch[b_idx, x_idx, y_idx] on a [batch, x, y, ...] tensor
         """
         x, y = output_size[0], output_size[1]
 
-        flat_idx = torch.argsort(torch.randn((batch_size, x * y)), dim=1)[:, :number_of_sensors] # distinct grid points, works when x or y < number_of_sensors
+        flat_idx = torch.argsort(torch.randn((batch_size, x * y), generator=generator), dim=1)[:, :number_of_sensors] # distinct grid points, works when x or y < number_of_sensors
         x_idx, y_idx = flat_idx // y, flat_idx % y
         b_idx = torch.arange(batch_size)[:, None].expand(-1, number_of_sensors)
         return b_idx, x_idx, y_idx
@@ -374,7 +491,7 @@ class ModelClass(ABC, torch.nn.Module):
             number_of_sensors: how many sensors to sample
             sensor_indexing: "rand", or "midline" / "top" / "bot" / "rand_const" / "manual" (read from the buffers)
             channel_slice: the channels the sensors read
-            seed: seeds torch before the "rand" draw
+            seed: seeds the "rand" draw (local generator, the global rng is untouched)
         Output:
             sensors_vals: [batch, seq_len, num_sensors, ch]
             sensor_locs: [batch, num_sensors, 2] as (x, y) grid indices
@@ -387,8 +504,9 @@ class ModelClass(ABC, torch.nn.Module):
         if debug: print(f"[index]: input batch = {batch.shape}, sensor mode = {sensor_indexing}")
 
         if sensor_indexing == "rand":
-            if seed is not None: torch.manual_seed(seed)
-            b_idx, x_idx, y_idx = self.random_sensor_pick(b, (x, y), number_of_sensors)
+            # a local generator, torch.manual_seed here reset the global rng every forward: identical dropout masks / diffusion noise every batch
+            generator = torch.Generator().manual_seed(seed) if seed is not None else None
+            b_idx, x_idx, y_idx = self.random_sensor_pick(b, (x, y), number_of_sensors, generator=generator)
             batch_perm = batch.permute(0, 2, 3, 1, 4) # [batch, x, y, seq_len, channels]
             sensors = batch_perm[b_idx, x_idx, y_idx][..., channel_slice].transpose(1, 2) # indexing gives [batch, num_sensors, seq_len, ch] -> [batch, seq_len, num_sensors, ch]
             locs = torch.stack([x_idx, y_idx], dim=-1)
